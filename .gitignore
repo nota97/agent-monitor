@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+logs/*.log
+database/*.db
+screenshots/*.png
+.DS_Store
+node_modules/
+npm-debug.log*
+.env
+.pids/
+database/runtime_state.json
+screenshots/*.jpg
+agent-monitor.memory-card.json

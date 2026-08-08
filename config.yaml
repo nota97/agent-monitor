@@ -1,0 +1,62 @@
+app:
+  host: 0.0.0.0
+  port: 8080
+  timezone: Asia/Shanghai
+  database_url: sqlite:///./database/sqlite.db
+wechat:
+  enabled: true
+  whitelist:
+  - Lanlanlan_i99
+  allow_file_helper: true
+  push_url: http://127.0.0.1:18080/push
+telegram:
+  enabled: true
+  bot_token: ''
+  allowed_chat_ids:
+  - '6719109986'
+screenshot:
+  path: ./screenshots
+  retention_days: 7
+  provider: snipaste
+  snipaste_path: /Applications/Snipaste.app/Contents/MacOS/Snipaste
+  block_seconds: 10
+agent:
+  codex:
+    display_name: Codex Desktop
+    process_name: Codex
+    window_app_name: Codex
+    log_path: ./logs/codex.log
+  claude:
+    display_name: Claude Code
+    process_name: claude
+    window_app_name: iTerm2
+    window_bundle_id: com.googlecode.iterm2
+    log_path: ./logs/claude.log
+    stuck_threshold_minutes: 5
+  cursor:
+    display_name: Cursor
+    process_name: Cursor
+    window_app_name: Cursor
+  vscode:
+    display_name: VSCode
+    process_name: Code
+    window_app_name: Visual Studio Code
+  chrome:
+    display_name: Chrome
+    process_name: Google Chrome
+    window_app_name: Google Chrome
+security:
+  forbidden_keywords:
+  - rm -rf
+  - shutdown
+  - reboot
+  - sudo
+  - launchctl
+  - chmod 777
+  - mkfs
+  - dd if=
+workbench:
+  enabled: true
+  pi_bin: pi
+  poll_seconds: 2
+  redmine_mcp_command: /Users/gali/Documents/Codex/2026-07-17/code/outputs/redmine-mcp/run-redmine-mcp.zsh

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Agent Workbench</title>
+  <link rel="stylesheet" href="/static/workbench.css?v=20260808-7">
+</head>
+<body>
+  <div class="wallpaper" aria-hidden="true"></div>
+  <div class="app-window">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div><strong>Agent</strong><small>Workbench</small></div>
+      </div>
+
+      <nav class="nav-list" aria-label="工作台视图">
+        <button class="nav-item active" data-view="all"><span class="nav-icon grid-icon"></span>任务看板</button>
+        <button class="nav-item" data-view="review"><span class="nav-icon review-icon"></span>待复核 <em id="reviewBadge">0</em></button>
+        <button class="nav-item" data-view="blocked"><span class="nav-icon alert-icon"></span>需要处理 <em id="blockedBadge">0</em></button>
+      </nav>
+
+      <section class="sidebar-section">
+        <div class="section-label"><span>项目</span><button class="mini-add" data-open="projectDialog" aria-label="添加项目">+</button></div>
+        <div id="projectList" class="project-list"></div>
+      </section>
+
+      <div class="sidebar-status">
+        <span class="status-light"></span>
+        <div><strong>Pi 调度器</strong><small>本机运行中</small></div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="toolbar">
+        <div class="traffic-lights" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="toolbar-title"><span>工作台</span><b id="currentView">所有任务</b></div>
+        <div class="toolbar-actions">
+          <button class="button secondary" data-open="projectDialog">新建项目</button>
+          <button class="button primary" data-open="taskDialog"><span>＋</span>添加任务</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <section class="overview" aria-label="任务概览">
+          <div class="selected-project">
+            <span id="selectedProjectDot" aria-hidden="true"></span>
+            <div><small>当前项目</small><strong id="selectedProjectName">所有项目</strong></div>
+          </div>
+          <div class="metric-strip">
+            <article><span>进行中</span><strong id="metricRunning">0</strong><i class="blue"></i></article>
+            <article><span>需要处理</span><strong id="metricBlocked">0</strong><i class="orange"></i></article>
+            <article><span>待复核</span><strong id="metricReview">0</strong><i class="green"></i></article>
+          </div>
+        </section>
+
+        <section id="emptyState" class="empty-state hidden">
+          <div class="empty-orbit"><span></span></div>
+          <h2>从第一个项目开始</h2>
+          <p>添加代码目录，再放入一个本地任务或 Redmine 工单。</p>
+          <button class="button primary" data-open="projectDialog">添加项目</button>
+        </section>
+
+        <section id="board" class="board" aria-label="任务看板"></section>
+      </div>
+    </main>
+  </div>
+
+  <div id="sheetBackdrop" class="sheet-backdrop hidden"></div>
+  <aside id="taskSheet" class="task-sheet" aria-label="任务详情" aria-hidden="true">
+    <div class="sheet-handle"></div>
+    <div id="taskDetail"></div>
+  </aside>
+
+  <dialog id="projectDialog" class="modal">
+    <form id="projectForm">
+      <div class="modal-head"><div><small>PROJECT</small><h2>添加项目</h2></div><button type="button" class="icon-button" data-close>×</button></div>
+      <label>项目名称<input name="name" required maxlength="100" placeholder="例如：关务工作台"></label>
+      <label>代码目录<input name="repo_path" required placeholder="/Users/me/Projects/app"></label>
+      <label>Redmine 项目标识 <small>可选</small><input name="redmine_project_id" placeholder="例如：gw3"></label>
+      <label>标识颜色<input name="color" type="color" value="#0a84ff"></label>
+      <p class="form-error" role="alert"></p>
+      <div class="modal-actions"><button type="button" class="button secondary" data-close>取消</button><button class="button primary">创建项目</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="taskDialog" class="modal">
+    <form id="taskForm">
+      <div class="modal-head"><div><small>NEW WORK ITEM</small><h2>添加待办任务</h2></div><button type="button" class="icon-button" data-close>×</button></div>
+      <label>所属项目<select name="project_id" id="taskProject" required></select></label>
+      <div class="split-fields">
+        <label>Redmine 编号 <small>可选</small><input name="redmine_issue_id" type="number" min="1" placeholder="12345"></label>
+        <label>优先级<select name="priority"><option value="80">高</option><option value="50" selected>普通</option><option value="20">低</option></select></label>
+      </div>
+      <label>本地任务标题 <small>填写 Redmine 编号时可留空</small><input name="title" maxlength="300" placeholder="修复导入校验问题"></label>
+      <label>任务说明 <small>Redmine 任务会自动获取描述</small><textarea name="description" rows="5" placeholder="目标、验收条件和必要背景"></textarea></label>
+      <p class="form-error" role="alert"></p>
+      <div class="modal-actions"><button type="button" class="button secondary" data-close>取消</button><button class="button primary">加入队列</button></div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/static/workbench.js?v=20260808-8" defer></script>
+</body>
+</html>
