@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import BackgroundTasks
 from sqlalchemy.orm import Session
 
+from services.pi_workbench_service import respond_to_blocker
 from schemas import WechatCommandOut
 from services.format_service import divider, format_dt, format_duration, truncate_text
 from services.log_service import get_log_health, read_claude_activity, read_tail
@@ -134,6 +135,24 @@ def _handle_slash_command(text: str, user_id: str, db: Session) -> WechatCommand
         return WechatCommandOut(content=format_status_text(get_system_status()))
     if text == "/tasks":
         return WechatCommandOut(content=_format_tasks(db))
+    if text.startswith("/block "):
+        parts = text.split(maxsplit=3)
+        if len(parts) < 3:
+            return WechatCommandOut(content="❌ 阻塞处理\n━━━━━━━━━━━━━━\n用法：/block <阻塞ID> allow [处理说明] 或 /block <阻塞ID> reject <原因>")
+        blocker_id, action = parts[1], parts[2].lower()
+        value = parts[3].strip() if len(parts) == 4 else None
+        if action in {"allow", "approve", "允许"}:
+            approved = True
+        elif action in {"reject", "拒绝"}:
+            approved = False
+        else:
+            return WechatCommandOut(content="❌ 阻塞处理\n━━━━━━━━━━━━━━\n操作只能是 allow 或 reject")
+        try:
+            respond_to_blocker(blocker_id, approved, value)
+        except (ValueError, RuntimeError) as exc:
+            return WechatCommandOut(content=f"❌ 阻塞处理失败\n{divider()}\n{exc}")
+        result = "已允许，Pi 将继续执行" if approved else "已拒绝，Pi 将停止当前操作"
+        return WechatCommandOut(content=f"✅ 阻塞已处理\n{divider()}\n{result}")
     if text == "/ps":
         return WechatCommandOut(content=_format_runtime(db, user_id))
     if text.startswith("/dir"):

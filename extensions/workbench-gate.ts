@@ -9,7 +9,6 @@ const guardedCommands = [
 	/\bgit\s+(push|clean|reset\s+--hard)\b/i,
 	/\b(npm|pnpm|yarn|pip|pip3|brew)\s+(install|add)\b/i,
 	/\b(launchctl|docker|kubectl|ssh|scp|rsync)\b/i,
-	/\b(curl|wget)\b/i,
 ];
 
 export default function workbenchGate(pi: ExtensionAPI) {

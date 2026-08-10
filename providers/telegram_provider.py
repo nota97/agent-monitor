@@ -77,6 +77,12 @@ class TelegramProvider:
             self._send_text(chat_id, f"请先配置白名单\nchat_id: {chat_id}\n将它加入 config.yaml telegram.allowed_chat_ids")
             return
 
+        if self._handle_block_command(chat_id, text):
+            return
+
+        if self._handle_review_command(chat_id, text):
+            return
+
         if text == "截图":
             for index, item in enumerate(self._capture_screens(), start=1):
                 self._send_document(chat_id, Path(item["path"]), f"屏幕 {index} 原图")
@@ -93,6 +99,130 @@ class TelegramProvider:
                 self._send_photo(chat_id, result["path"], result.get("content") or "图片")
         else:
             self._send_text(chat_id, result.get("content") or "空响应")
+
+    def _handle_block_command(self, chat_id: str, text: str) -> bool:
+        if text == "/blocks":
+            try:
+                response = requests.get(f"{self.api_base}/api/workbench", timeout=20)
+                response.raise_for_status()
+                items = response.json().get("items", [])
+            except requests.RequestException as exc:
+                self._send_text(chat_id, f"读取阻塞任务失败：{_redact_error(exc)}")
+                return True
+            blocked = [item for item in items if item.get("blocker")]
+            if not blocked:
+                self._send_text(chat_id, "当前没有待处理的阻塞任务")
+                return True
+            lines = ["⏸ 待处理阻塞任务"]
+            for item in blocked:
+                blocker = item["blocker"]
+                lines.extend(
+                    [
+                        "",
+                        f"任务：{item.get('title', '未命名任务')}",
+                        f"原因：{blocker.get('title', '需要确认')}",
+                        f"允许：/block {blocker['id']} allow",
+                        f"拒绝：/block {blocker['id']} reject <原因>",
+                    ]
+                )
+            self._send_text(chat_id, "\n".join(lines))
+            return True
+        if not text.startswith("/block "):
+            return False
+        parts = text.split(maxsplit=3)
+        if len(parts) < 3:
+            self._send_text(chat_id, "用法：/block <阻塞ID> allow [处理说明] 或 /block <阻塞ID> reject <原因>")
+            return True
+        blocker_id, action = parts[1], parts[2].lower()
+        value = parts[3].strip() if len(parts) == 4 else None
+        if action in {"allow", "approve", "允许"}:
+            approved = True
+        elif action in {"reject", "拒绝"}:
+            approved = False
+        else:
+            self._send_text(chat_id, "操作只能是 allow 或 reject")
+            return True
+        try:
+            response = requests.post(
+                f"{self.api_base}/api/workbench/blockers/{blocker_id}/respond",
+                json={"approved": approved, "value": value},
+                timeout=20,
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            detail = ""
+            if exc.response is not None:
+                detail = exc.response.json().get("detail", "")
+            self._send_text(chat_id, f"阻塞处理失败：{detail or _redact_error(exc)}")
+            return True
+        result = "已允许，Pi 将继续执行" if approved else "已拒绝，Pi 将停止当前操作"
+        self._send_text(chat_id, f"✅ 阻塞已处理\n{result}")
+        return True
+
+    def _handle_review_command(self, chat_id: str, text: str) -> bool:
+        if text == "/reviews":
+            try:
+                response = requests.get(f"{self.api_base}/api/workbench", timeout=20)
+                response.raise_for_status()
+                items = response.json().get("items", [])
+            except requests.RequestException as exc:
+                self._send_text(chat_id, f"读取待复核任务失败：{_redact_error(exc)}")
+                return True
+            reviews = [item for item in items if item.get("status") in {"review", "sync_failed"}]
+            if not reviews:
+                self._send_text(chat_id, "当前没有待复核任务")
+                return True
+            lines = ["📝 待复核任务"]
+            for item in reviews:
+                summary = item.get("result_summary") or item.get("review", {}).get("summary") or "暂无完成摘要"
+                lines.extend(
+                    [
+                        "",
+                        f"任务：{item.get('title', '未命名任务')}",
+                        f"ID：{item['id']}",
+                        f"摘要：{_truncate(summary, 700)}",
+                        f"详情：/review {item['id']}",
+                    ]
+                )
+            self._send_text(chat_id, "\n".join(lines))
+            return True
+
+        if not text.startswith("/review "):
+            return False
+        item_id = text.removeprefix("/review ").strip()
+        if not item_id:
+            self._send_text(chat_id, "用法：/review <任务ID>")
+            return True
+        try:
+            response = requests.get(f"{self.api_base}/api/workbench/items/{item_id}", timeout=20)
+            response.raise_for_status()
+            item = response.json()
+        except requests.RequestException as exc:
+            detail = ""
+            if exc.response is not None:
+                try:
+                    detail = str(exc.response.json().get("detail", ""))
+                except ValueError:
+                    detail = exc.response.text[:300]
+            self._send_text(chat_id, f"读取复核详情失败：{detail or _redact_error(exc)}")
+            return True
+        if item.get("status") not in {"review", "sync_failed"}:
+            self._send_text(chat_id, f"任务当前状态为 {item.get('status', '未知')}，不在待复核列表")
+            return True
+        files = item.get("changed_files") or []
+        lines = [
+            f"📝 待复核：{item.get('title', '未命名任务')}",
+            f"任务ID：{item['id']}",
+            "",
+            "完成报告：",
+            _truncate(item.get("result_summary") or "暂无完成摘要", 3500),
+        ]
+        if item.get("diff_summary"):
+            lines.extend(["", "代码变更：", _truncate(item["diff_summary"], 1200)])
+        if files:
+            lines.extend(["", "改动文件：", _truncate("\n".join(files), 1200)])
+        self._send_text(chat_id, "\n".join(lines))
+        return True
 
     def _capture_screens(self) -> list[dict[str, Any]]:
         response = requests.post(f"{self.api_base}/api/screenshot/screens", timeout=120)
@@ -182,6 +312,11 @@ class TelegramProvider:
                 timeout=60,
             )
         response.raise_for_status()
+
+
+def _truncate(value: object, limit: int) -> str:
+    text = str(value).strip()
+    return text if len(text) <= limit else f"{text[:limit]}…"
 
 
 if __name__ == "__main__":

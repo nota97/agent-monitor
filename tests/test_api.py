@@ -27,19 +27,24 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20260808-8" in page.text
-    assert "workbench.css?v=20260808-7" in page.text
+    assert "workbench.js?v=20260809-15" in page.text
+    assert "workbench.css?v=20260808-14" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
+    assert 'name="module_key"' in page.text
     assert "event.currentTarget.reset" not in script.text
     assert "window.prompt" not in script.text
     assert 'id="reviewFeedback"' in script.text
+    assert 'id="reviewImageInput"' in script.text
     assert "请填写本次实际工时" not in script.text
     assert "实际工时（可选，不填则不登记）" in script.text
     assert 'data-pi-action="reload"' in script.text
     assert 'data-pi-action="restart"' in script.text
+    assert "data-redmine-retry" in script.text
     assert "pi --session" in script.text
     assert "function renderSelectedProject()" in script.text
+    assert "function moduleHtml(item)" in script.text
+    assert "data-column-toggle" in script.text
     assert "function renderDescription(item)" in script.text
     assert "signature === state.boardSignature" in script.text
     assert script.text.index("${actionHtml(item)}") < script.text.index("任务说明")
@@ -49,6 +54,12 @@ def test_workbench_rejects_non_local_client():
     with TestClient(app, client=("192.168.1.20", 50000)) as client:
         response = client.get("/api/workbench")
     assert response.status_code == 403
+
+
+def test_legacy_agent_task_api_is_not_exposed():
+    with TestClient(app) as client:
+        response = client.post("/api/tasks", json={"agent": "codex", "prompt": "test"})
+    assert response.status_code == 404
 
 
 def test_pi_runtime_actions(monkeypatch):

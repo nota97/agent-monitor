@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from models.workbench import Project, WorkItem
+from settings import BASE_DIR, get_settings
+
+ESCALATION_OUTPUT_DIR = BASE_DIR / "data" / "codex-escalation"
+MAX_ESCALATION_OUTPUT_CHARS = 12_000
+
+
+@dataclass(frozen=True)
+class CodexEscalationResult:
+    summary: str
+    artifact_path: Path | None = None
+    error: str | None = None
+
+
+def _codex_executable() -> str:
+    configured = get_settings().workbench.codex_bin
+    if Path(configured).expanduser().exists():
+        return str(Path(configured).expanduser())
+    path = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"])
+    return shutil.which(configured, path=path) or configured
+
+
+def _codex_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    node_bin = get_settings().workbench.codex_node_bin
+    if node_bin:
+        environment["PATH"] = os.pathsep.join([node_bin, environment.get("PATH", "")])
+    return environment
+
+
+def _escalation_prompt(item: WorkItem, project: Project, failure_context: str) -> str:
+    task_context = item.prompt or item.description or item.title
+    source = f"Redmine #{item.external_id}" if item.external_id else "本地任务"
+    return f"""你是 Agent Workbench 的 Codex debug partner。同一任务已连续三次未通过人工复核。你只做只读诊断，不修改文件、配置、数据库、远程系统或 Redmine，也不调用子 Agent。
+
+项目：{project.name}
+代码目录：{project.repo_path}
+任务来源：{source}
+任务标题：{item.title}
+任务内容：
+{task_context}
+
+Pi 的前三轮执行与复核证据：
+{failure_context}
+
+请基于当前工作区和上述证据进行最小范围诊断，输出：
+1. 最可能的根因及证据；
+2. Pi 下一轮应执行的具体检查、修改方向和验证命令；
+3. 仍不确定的点与应保持的安全边界。
+
+Pi 主 Agent 是唯一写入者，并保留它自己的 reviewer 流程；不要输出泛泛复核意见，不要建议绕过权限门禁。"""
+
+
+def run_codex_escalation(item: WorkItem, project: Project, failure_context: str) -> CodexEscalationResult | None:
+    config = get_settings().workbench
+    if not config.codex_escalation_enabled:
+        return None
+
+    ESCALATION_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    artifact_path = ESCALATION_OUTPUT_DIR / f"{item.id}.md"
+    command = [
+        _codex_executable(),
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+        "--output-last-message",
+        str(artifact_path),
+        _escalation_prompt(item, project, failure_context),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=project.repo_path,
+            env=_codex_environment(),
+            capture_output=True,
+            text=True,
+            timeout=config.codex_escalation_timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CodexEscalationResult(summary="", error=f"Codex 协助诊断超时（{config.codex_escalation_timeout_seconds} 秒）")
+    except OSError as exc:
+        return CodexEscalationResult(summary="", error=f"Codex 协助诊断无法启动：{exc}")
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or f"Codex exited with {result.returncode}").strip()
+        return CodexEscalationResult(summary="", error=f"Codex 协助诊断失败：{detail[:1000]}")
+
+    try:
+        summary = artifact_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        summary = (result.stdout or "").strip()
+    if not summary:
+        return CodexEscalationResult(summary="", error="Codex 协助诊断未返回结论")
+    return CodexEscalationResult(summary=summary[:MAX_ESCALATION_OUTPUT_CHARS], artifact_path=artifact_path)

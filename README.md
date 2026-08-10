@@ -6,13 +6,14 @@
 
 ## Agent Workbench
 
-浏览器打开 `http://127.0.0.1:8080/workbench`，可以按项目管理 Pi 开发任务：
+浏览器打开 `http://127.0.0.1:18081/workbench`，可以按项目管理 Pi 开发任务：
 
 - 添加本地任务或 Redmine 工单编号
 - Pi 自动领取队列，同一项目串行执行
+- 同一任务第 3 次人工复核驳回后，由 Codex 进行一次只读诊断并将结论交给 Pi；Pi 原有 reviewer 流程不变
 - 实时查看任务状态和工具活动
 - 权限或信息不足时暂停并等待处理
-- 查看完成摘要、修改文件、Git diff 和执行记录
+- 查看完成摘要、嵌套源码仓库的 Git 基线/Diff、当前工作包的改动文件名和执行记录
 - 复核驳回后携带反馈继续同一任务
 - 复核通过后将 Redmine 工单更新为已解决并登记工时
 
@@ -27,9 +28,16 @@ workbench:
   pi_bin: pi
   poll_seconds: 2
   redmine_mcp_command: /path/to/run-redmine-mcp.zsh
+  codex_escalation_enabled: true
+  codex_escalation_rejection_threshold: 3
+  codex_bin: /path/to/codex
+  codex_node_bin: /path/to/node/bin
+  codex_escalation_timeout_seconds: 300
 ```
 
 Redmine 凭证由 MCP 服务管理，不保存在工作台数据库中。
+
+首次安装或升级依赖执行 `scripts/bootstrap.sh`；日常 launchd 启动只加载已固定的 `.venv`，不会联网安装依赖。
 
 ## 功能
 
@@ -189,8 +197,8 @@ Agent:
 
 ```yaml
 app:
-  host: 0.0.0.0
-  port: 8080
+  host: 127.0.0.1
+  port: 18081
   timezone: Asia/Shanghai
 
 wechat:
@@ -255,14 +263,6 @@ GET /api/logs/{agent_name}?lines=100
 GET /api/logs/{agent_name}/health
 ```
 
-### 任务
-
-```http
-POST /api/tasks
-GET /api/tasks
-GET /api/tasks/{task_id}
-```
-
 ### 微信
 
 ```http
@@ -316,36 +316,29 @@ claude -p "<任务内容>"
 
 ## 安装
 
-### 1. 创建虚拟环境
+### 1. 安装或升级依赖
 
 ```bash
 cd /Users/gali/JobProjects/wx/agent-monitor
-python3.12 -m venv .venv
-source .venv/bin/activate
+scripts/bootstrap.sh
 ```
 
-### 2. 安装依赖
-
-```bash
-pip install -r requirements.txt
-```
-
-### 3. 初始化目录
+### 2. 初始化目录
 
 ```bash
 mkdir -p database logs screenshots scripts
 ```
 
-### 4. 启动服务
+### 3. 启动服务
 
 ```bash
-uvicorn app:app --host 0.0.0.0 --port 8080
+uvicorn app:app --host 127.0.0.1 --port 18081
 ```
 
-### 5. 验证
+### 4. 验证
 
 ```bash
-curl http://127.0.0.1:8080/api/status
+curl http://127.0.0.1:18081/api/status
 ```
 
 ## 一键启动
@@ -357,16 +350,14 @@ curl http://127.0.0.1:8080/api/status
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app:app --host 0.0.0.0 --port 8080
+exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port 18081
 ```
 
 执行：
 
 ```bash
 chmod +x scripts/start.sh
+./scripts/bootstrap.sh
 ./scripts/start.sh
 ```
 
@@ -496,7 +487,7 @@ export WECHATY_PUPPET_SERVICE_TOKEN=你的token
 3. 暂时用 API 直接测试后端：
 
 ```bash
-curl -X POST http://127.0.0.1:8080/api/wechat/command \
+curl -X POST http://127.0.0.1:18081/api/wechat/command \
   -H 'Content-Type: application/json' \
   -d '{"user_id":"Lanlanlan_i99","command":"帮助"}'
 ```

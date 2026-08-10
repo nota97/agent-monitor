@@ -1,6 +1,6 @@
 app:
-  host: 0.0.0.0
-  port: 8080
+  host: 127.0.0.1
+  port: 18081
   timezone: Asia/Shanghai
   database_url: sqlite:///./database/sqlite.db
 wechat:
@@ -60,3 +60,9 @@ workbench:
   pi_bin: pi
   poll_seconds: 2
   redmine_mcp_command: /Users/gali/Documents/Codex/2026-07-17/code/outputs/redmine-mcp/run-redmine-mcp.zsh
+  codex_escalation_enabled: true
+  codex_escalation_rejection_threshold: 3
+  codex_bin: /Users/gali/.nvm/versions/node/v22.19.0/bin/codex
+  codex_node_bin: /Users/gali/.nvm/versions/node/v22.19.0/bin
+  codex_escalation_timeout_seconds: 300
+  review_image_retention_days: 30

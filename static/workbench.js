@@ -13,15 +13,41 @@ const state = {
   currentItemId: null,
   boardSignature: null,
   boardRendered: false,
+  expandedColumns: new Set(),
   detailSignature: null,
 };
 let toastTimer;
+let reviewImages = [];
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 
 function escapeHtml(value = "") {
   return String(value).replace(/[&<>"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char]);
+}
+
+function renderReviewImages() {
+  const preview = $("#reviewImagePreview");
+  if (!preview) return;
+  preview.innerHTML = reviewImages.map((image, index) => `<div class="review-image-preview"><img src="${image.url}" alt="${escapeHtml(image.file.name)}"><button type="button" data-review-image-remove="${index}" aria-label="移除图片">×</button></div>`).join("");
+}
+
+function addReviewImages(files) {
+  const images = [...files].filter((file) => file.type.startsWith("image/"));
+  if (!images.length) return showToast("请粘贴或选择图片文件", true);
+  const accepted = images.filter((file) => file.size <= 4 * 1024 * 1024).slice(0, 5 - reviewImages.length);
+  if (accepted.length !== images.length) showToast("最多 5 张图片，且单张不能超过 4 MB", true);
+  reviewImages.push(...accepted.map((file) => ({ file, url: URL.createObjectURL(file) })));
+  renderReviewImages();
+}
+
+function reviewImagePayloads() {
+  return Promise.all(reviewImages.map(({ file }) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ filename: file.name, data_url: reader.result });
+    reader.onerror = () => reject(new Error("读取复核图片失败"));
+    reader.readAsDataURL(file);
+  })));
 }
 
 async function request(url, options = {}) {
@@ -102,6 +128,7 @@ function renderBoard() {
       item.id,
       item.board_status,
       item.priority,
+      item.module_key,
       item.updated_at,
       item.project_name,
       item.title,
@@ -110,6 +137,7 @@ function renderBoard() {
       item.result_summary,
       item.error,
     ]),
+    expandedColumns: [...state.expandedColumns],
   });
   if (signature === state.boardSignature) return;
 
@@ -118,9 +146,14 @@ function renderBoard() {
   board.classList.toggle("animate-cards", animate);
   board.innerHTML = columns.map((column) => {
     const cards = items.filter((item) => item.board_status === column.key);
-    return `<section class="board-column" style="--column-color:${column.color}">
+    const expanded = state.expandedColumns.has(column.key);
+    const visibleCards = expanded ? cards : cards.slice(0, 3);
+    const toggle = cards.length > 3
+      ? `<button class="column-toggle" data-column-toggle="${column.key}">${expanded ? "收起任务" : `展开其余 ${cards.length - 3} 项`}</button>`
+      : "";
+    return `<section class="board-column${expanded ? " expanded" : ""}" style="--column-color:${column.color}">
       <header class="column-head"><span></span><h2>${column.label}</h2><em>${cards.length}</em></header>
-      <div class="card-stack">${cards.length ? cards.map(taskCard).join("") : '<div class="empty-column">暂无任务</div>'}</div>
+      <div class="card-stack">${cards.length ? visibleCards.map(taskCard).join("") : '<div class="empty-column">暂无任务</div>'}</div>${toggle}
     </section>`;
   }).join("");
   state.boardSignature = signature;
@@ -156,6 +189,7 @@ async function openItem(itemId, quiet = false) {
     const detailSignature = JSON.stringify([
       item.id,
       item.status,
+      item.module_key,
       item.session_id,
       item.updated_at,
       item.error,
@@ -190,11 +224,18 @@ function detailHtml(item) {
     <button class="icon-button" data-sheet-close>×</button>
   </header>
   ${sessionHtml(item)}
+  ${moduleHtml(item)}
   ${actionHtml(item)}
   <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
   ${item.result_summary ? `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${escapeHtml(item.result_summary)}</div></section>` : ""}
   ${item.diff_summary ? `<section class="detail-section"><h3>代码变更</h3><div class="summary-box">${escapeHtml(item.diff_summary)}</div>${files.length ? `<div class="file-list">${files.map((file) => `<code>${escapeHtml(file)}</code>`).join("")}</div>` : ""}${item.review?.diff_text ? `<details class="diff-details"><summary>查看完整差异</summary><pre>${escapeHtml(item.review.diff_text)}</pre></details>` : ""}</section>` : ""}
   <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>`;
+}
+
+function moduleHtml(item) {
+  const moduleKey = item.module_key || "";
+  return `<section class="module-panel"><div><span>MODULE LOCK</span><p>相同模块串行；留空时独占整个项目。</p></div>
+    <div class="module-edit"><input id="moduleKey" maxlength="160" value="${escapeHtml(moduleKey)}" placeholder="例如：出口复运匹配"><button class="runtime-button" data-module="save" data-id="${item.id}">保存模块</button></div></section>`;
 }
 
 function sessionHtml(item) {
@@ -248,12 +289,14 @@ function actionHtml(item) {
       return `<section class="action-panel"><h3>Redmine 同步失败</h3><p>${escapeHtml(item.error || "修改已复核通过，请重试 Redmine 同步。")}</p>
         <textarea id="resolutionNotes" rows="4" placeholder="问题修复说明">${escapeHtml(notes)}</textarea>
         ${item.external_id ? '<input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="实际工时（可选，不填则不登记）">' : ""}
-        <div class="action-row"><button class="button primary" data-review="approve" data-id="${item.id}" data-redmine="${item.external_id || ""}">重试同步</button></div></section>`;
+        <div class="action-row"><button class="button primary" data-redmine-retry="${item.id}">重试同步</button></div></section>`;
     }
     return `<section class="action-panel review-panel"><h3>等待你的复核</h3><p>根据实际验证结果选择下一步。验证不通过时，补充信息会发送给同一个 Pi 会话继续修改。</p>
       <div class="review-choice reject-choice">
         <div class="review-choice-head"><strong>验证不通过</strong><span>填写实际现象、期望结果、复现步骤或需要补充的内容。</span></div>
         <textarea id="reviewFeedback" rows="3" placeholder="例如：空值保存后仍提示必填；请检查草单生成场景并补充验证。"></textarea>
+        <div class="review-image-tools"><input id="reviewImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple><button type="button" class="runtime-button" data-review-image-select>粘贴截图或选择图片</button><span>最多 5 张，单张不超过 4 MB</span></div>
+        <div id="reviewImagePreview" class="review-image-preview-list"></div>
         <div class="action-row"><button class="button secondary" data-review="reject" data-id="${item.id}">提交意见并继续修改</button></div>
       </div>
       <div class="review-divider"><span>或</span></div>
@@ -332,6 +375,7 @@ async function submitTask(event) {
   data.project_id = Number(data.project_id);
   data.priority = Number(data.priority);
   data.redmine_issue_id = data.redmine_issue_id ? Number(data.redmine_issue_id) : null;
+  data.module_key = data.module_key.trim() || null;
   clearFormError(form);
   submitButton.disabled = true;
   submitButton.textContent = data.redmine_issue_id ? "读取工单中…" : "添加中…";
@@ -364,7 +408,13 @@ function clearFormError(form) {
 }
 
 async function handleAction(target) {
-  if (target.dataset.piAction) {
+  if (target.dataset.module) {
+    const moduleKey = $("#moduleKey")?.value.trim() || null;
+    await request(`/api/workbench/items/${target.dataset.id}/module`, { method: "PATCH", body: JSON.stringify({ module_key: moduleKey }) });
+    showToast(moduleKey ? "模块锁已更新" : "已恢复项目级独占");
+    await refresh();
+    return;
+  } else if (target.dataset.piAction) {
     await request(`/api/workbench/items/${target.dataset.id}/pi/${target.dataset.piAction}`, { method: "POST", body: "{}" });
     showToast(target.dataset.piAction === "reload" ? "已请求 Pi 重新加载配置" : "Pi 已安全重启并继续原会话");
     await refresh();
@@ -377,10 +427,16 @@ async function handleAction(target) {
     const hours = $("#resolutionHours")?.value;
     await request(`/api/workbench/items/${target.dataset.id}/review/approve`, { method: "POST", body: JSON.stringify({ resolution_notes: $("#resolutionNotes")?.value || "", hours: hours ? Number(hours) : null }) });
     showToast("复核已通过，任务完成");
+  } else if (target.dataset.redmineRetry) {
+    await request(`/api/workbench/items/${target.dataset.redmineRetry}/redmine/retry`, { method: "POST", body: "{}" });
+    showToast("Redmine 已同步，任务完成");
   } else if (target.dataset.review === "reject") {
     const feedback = $("#reviewFeedback")?.value.trim();
     if (!feedback) throw new Error("请先填写验证不通过的现象或修改意见");
-    await request(`/api/workbench/items/${target.dataset.id}/review/reject`, { method: "POST", body: JSON.stringify({ feedback }) });
+    const images = await reviewImagePayloads();
+    await request(`/api/workbench/items/${target.dataset.id}/review/reject`, { method: "POST", body: JSON.stringify({ feedback, images }) });
+    reviewImages.forEach((image) => URL.revokeObjectURL(image.url));
+    reviewImages = [];
     showToast("任务已带着复核意见重新排队");
   } else if (target.dataset.retry) {
     await request(`/api/workbench/items/${target.dataset.retry}/retry`, { method: "POST", body: "{}" });
@@ -406,8 +462,25 @@ document.addEventListener("click", async (event) => {
   if (close) return close.closest("dialog").close();
   const sheetClose = event.target.closest("[data-sheet-close]");
   if (sheetClose || event.target.id === "sheetBackdrop") return closeSheet();
+  const reviewImageSelect = event.target.closest("[data-review-image-select]");
+  if (reviewImageSelect) return $("#reviewImageInput")?.click();
+  const reviewImageRemove = event.target.closest("[data-review-image-remove]");
+  if (reviewImageRemove) {
+    const [image] = reviewImages.splice(Number(reviewImageRemove.dataset.reviewImageRemove), 1);
+    if (image) URL.revokeObjectURL(image.url);
+    return renderReviewImages();
+  }
   const card = event.target.closest("[data-item]");
   if (card) return openItem(card.dataset.item);
+  const columnToggle = event.target.closest("[data-column-toggle]");
+  if (columnToggle) {
+    const key = columnToggle.dataset.columnToggle;
+    if (state.expandedColumns.has(key)) state.expandedColumns.delete(key);
+    else state.expandedColumns.add(key);
+    state.boardSignature = null;
+    renderBoard();
+    return;
+  }
   const project = event.target.closest("[data-project]");
   if (project) {
     state.projectId = project.dataset.project === "all" ? null : Number(project.dataset.project);
@@ -422,12 +495,24 @@ document.addEventListener("click", async (event) => {
     renderBoard();
     return;
   }
-  const action = event.target.closest("[data-pi-action], [data-blocker], [data-review], [data-retry]");
+  const action = event.target.closest("[data-module], [data-pi-action], [data-blocker], [data-review], [data-redmine-retry], [data-retry]");
   if (action) {
     if (action.dataset.piAction === "restart" && !window.confirm("将中止当前操作并复用原 session_id 重启 Pi，确认继续？")) return;
     action.disabled = true;
     try { await handleAction(action); } catch (error) { showToast(error.message, true); action.disabled = false; }
   }
+});
+
+document.addEventListener("change", (event) => {
+  if (event.target.id === "reviewImageInput") addReviewImages(event.target.files || []);
+});
+
+document.addEventListener("paste", (event) => {
+  if (event.target.id !== "reviewFeedback") return;
+  const images = [...(event.clipboardData?.files || [])].filter((file) => file.type.startsWith("image/"));
+  if (!images.length) return;
+  event.preventDefault();
+  addReviewImages(images);
 });
 
 $("#projectForm").addEventListener("submit", submitProject);

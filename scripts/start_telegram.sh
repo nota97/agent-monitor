@@ -11,10 +11,9 @@ fi
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 
-if [ ! -d .venv ]; then
-  python3.12 -m venv .venv
+if [ ! -x .venv/bin/python ]; then
+  echo "缺少已安装的运行环境，请先执行 scripts/bootstrap.sh" >&2
+  exit 1
 fi
 
-source .venv/bin/activate
-pip install -r requirements.txt
-PYTHONPATH=. python providers/telegram_provider.py
+exec env PYTHONPATH=. .venv/bin/python providers/telegram_provider.py

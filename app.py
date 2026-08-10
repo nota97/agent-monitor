@@ -8,16 +8,23 @@ from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from api import logs, screenshot, status, task, wechat, workbench
-from database.session import init_db
+from api import logs, screenshot, status, wechat, workbench
+from database.session import SessionLocal, init_db
 from logger import logger
 from services.pi_workbench_service import scheduler
+from services.workbench_service import cleanup_review_images
 from settings import BASE_DIR
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     init_db()
+    db = SessionLocal()
+    try:
+        cleanup_review_images(db)
+        db.commit()
+    finally:
+        db.close()
     scheduler_enabled = os.getenv("AGENT_MONITOR_TESTING") != "1"
     if scheduler_enabled:
         scheduler.start()
@@ -44,6 +51,5 @@ def health() -> dict[str, str]:
 app.include_router(status.router)
 app.include_router(screenshot.router)
 app.include_router(logs.router)
-app.include_router(task.router)
 app.include_router(wechat.router)
 app.include_router(workbench.router)

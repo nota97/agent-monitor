@@ -92,7 +92,12 @@ class WorkItemCreate(BaseModel):
     title: str | None = Field(default=None, max_length=300)
     description: str = Field(default="", max_length=20000)
     priority: int = Field(default=50, ge=0, le=100)
+    module_key: str | None = Field(default=None, max_length=160)
     prompt: str | None = Field(default=None, max_length=20000)
+
+
+class WorkItemModuleUpdate(BaseModel):
+    module_key: str | None = Field(default=None, max_length=160)
 
 
 class BlockerResponse(BaseModel):
@@ -100,8 +105,14 @@ class BlockerResponse(BaseModel):
     value: str | None = Field(default=None, max_length=10000)
 
 
+class ReviewImage(BaseModel):
+    filename: str = Field(default="screenshot.png", max_length=255)
+    data_url: str = Field(min_length=24, max_length=6_000_000)
+
+
 class ReviewReject(BaseModel):
     feedback: str = Field(min_length=1, max_length=20000)
+    images: list[ReviewImage] = Field(default_factory=list, max_length=5)
 
 
 class ReviewApprove(BaseModel):

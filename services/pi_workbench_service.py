@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -10,13 +11,19 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import desc
+from sqlalchemy import desc, update
 
 from database.session import SessionLocal
 from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, WorkItem
+from services.codex_scout_service import run_codex_escalation as run_codex_escalation_diagnosis
 from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, build_task_prompt, new_id
 from settings import BASE_DIR, get_settings
+
+
+MAX_REVIEW_REPOS = 16
+MAX_WORK_FILES = 100
+_WORK_ITEM_ID = re.compile(r"RM-(\d+)", re.IGNORECASE)
 
 
 def now() -> datetime:
@@ -69,15 +76,195 @@ def _git_output(repo_path: str, args: list[str], limit: int = 60000) -> str:
     return output[:limit]
 
 
-def collect_review(repo_path: str) -> tuple[str, str, str]:
-    if not (Path(repo_path) / ".git").exists():
-        note = "当前目录不是 Git 仓库，无法生成差异。"
+def _review_repositories(project_path: str) -> list[Path]:
+    root = Path(project_path)
+    candidates = [root, root / "backend", root / "frontend", root / "project" / "backend", root / "project" / "frontend"]
+    repositories: set[Path] = set()
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        for current, directories, _ in os.walk(candidate):
+            path = Path(current)
+            depth = len(path.relative_to(candidate).parts)
+            if (path / ".git").exists():
+                repositories.add(path.resolve())
+                directories[:] = []
+                continue
+            if depth >= 3:
+                directories[:] = []
+            else:
+                directories[:] = [name for name in directories if name not in {".git", "node_modules", "work", "target"}]
+    return sorted(repositories, key=lambda path: str(path))[:MAX_REVIEW_REPOS]
+
+
+def _repo_label(project_path: str, repo_path: Path) -> str:
+    try:
+        return str(repo_path.relative_to(Path(project_path))) or "."
+    except ValueError:
+        return str(repo_path)
+
+
+def _status_files(status: str, label: str) -> list[str]:
+    return [f"[{label}] {line[3:] if len(line) > 3 else line}" for line in status.splitlines() if line.strip()]
+
+
+def capture_review_baseline(project_path: str) -> dict:
+    repositories = []
+    for repo in _review_repositories(project_path):
+        label = _repo_label(project_path, repo)
+        repositories.append(
+            {
+                "path": label,
+                "head": _git_output(str(repo), ["rev-parse", "HEAD"], 200),
+                "status": _git_output(str(repo), ["status", "--short", "--untracked-files=normal"], 12000),
+            }
+        )
+    return {"captured_at": now().isoformat(), "repositories": repositories}
+
+
+def _work_package_files(project_path: str, item: WorkItem, started_at: datetime) -> list[str]:
+    work_root = Path(project_path) / "work"
+    if not work_root.is_dir():
+        return []
+    identifiers = {str(item.external_id)} if item.external_id else set()
+    identifiers.update(_WORK_ITEM_ID.findall(f"{item.title}\n{item.description}"))
+    packages = [path for identifier in identifiers for path in work_root.glob(f"RM-{identifier}-*") if path.is_dir()]
+    changed = []
+    for package in sorted(set(packages)):
+        for current, directories, filenames in os.walk(package):
+            directories[:] = [name for name in directories if name not in {"node_modules", ".git"}]
+            for filename in filenames:
+                path = Path(current) / filename
+                try:
+                    if path.stat().st_mtime >= started_at.timestamp():
+                        changed.append(f"[work] {path.relative_to(project_path)}")
+                except OSError:
+                    continue
+                if len(changed) >= MAX_WORK_FILES:
+                    return changed
+    return changed
+
+
+def collect_review(
+    project_path: str,
+    baseline: dict | None = None,
+    item: WorkItem | None = None,
+    started_at: datetime | None = None,
+) -> tuple[str, str, str]:
+    repositories = _review_repositories(project_path)
+    if not repositories:
+        note = "项目下未发现 Git 仓库；本任务只可复核 Agent 报告与工作包文件名。"
         return note, "", note
-    status = _git_output(repo_path, ["status", "--short"])
-    stat = _git_output(repo_path, ["diff", "HEAD", "--stat", "--"])
-    diff = _git_output(repo_path, ["diff", "HEAD", "--no-color", "--"])
-    changed_files = "\n".join(line[3:] if len(line) > 3 else line for line in status.splitlines())
-    return stat or "没有已跟踪文件差异", changed_files, diff or "没有已跟踪文件差异"
+    baseline_by_path = {entry["path"]: entry for entry in (baseline or {}).get("repositories", [])}
+    summaries, diffs, changed_files = [], [], []
+    for repo in repositories:
+        label = _repo_label(project_path, repo)
+        status = _git_output(str(repo), ["status", "--short", "--untracked-files=normal"], 12000)
+        stat = _git_output(str(repo), ["diff", "HEAD", "--stat", "--"], 12000)
+        diff = _git_output(str(repo), ["diff", "HEAD", "--no-color", "--"])
+        baseline_status = baseline_by_path.get(label, {}).get("status", "")
+        baseline_note = "基线干净" if not baseline_status else f"启动前已有 {len(baseline_status.splitlines())} 项未提交改动，需人工区分"
+        if status or stat:
+            summaries.append(f"[{label}] {baseline_note}\n{stat or '仅包含未跟踪文件'}")
+            diffs.append(f"# {label}\n{diff or '仅包含未跟踪文件，未复制其内容。'}")
+            changed_files.extend(_status_files(status, label))
+    if item and started_at:
+        work_files = _work_package_files(project_path, item, started_at)
+        if work_files:
+            changed_files.extend(work_files)
+            summaries.append(f"工作包：本轮改动 {len(work_files)} 个文件（仅记录文件名，未复制内容）")
+    return (
+        "\n\n".join(summaries) or "没有检测到 Git 或工作包改动",
+        "\n".join(changed_files),
+        "\n\n".join(diffs) or "没有已跟踪文件差异",
+    )
+
+
+def _record_review_baseline(db, item: WorkItem, project: Project) -> dict:
+    baseline = capture_review_baseline(project.repo_path)
+    count = len(baseline["repositories"])
+    add_event(db, item.id, "review_baseline", f"已记录 {count} 个嵌套 Git 仓库的执行前基线", baseline)
+    return baseline
+
+
+def _claim_queued_work_item(db, item_id: str) -> bool:
+    return db.execute(
+        update(WorkItem)
+        .where(WorkItem.id == item_id, WorkItem.status == "queued")
+        .values(status="running", error=None)
+    ).rowcount == 1
+
+
+def _knowledge_capture_prompt(item: WorkItem, project: Project, review: Review | None) -> str:
+    files = (item.changed_files or "暂无改动文件记录")[:3000]
+    summary = (item.result_summary or "暂无完成报告")[:6000]
+    notes = (review.resolution_notes if review else "") or "用户已复核通过"
+    source = f"Redmine #{item.external_id}" if item.external_id else "本地任务"
+    return f"""/沉淀
+
+这是一个已通过人工复核的工作台任务。请根据当前会话中本轮开发过程，以及以下复核信息，严格按沉淀流程筛选并写入有长期价值的结论；无值得沉淀内容时明确跳过。不要修改项目代码、Redmine 或知识库的 wiki。
+
+若新增 raw 素材，文件开头必须写：`来源：工作台任务 {item.id}`；若有 Redmine 工单，同时写 `{source}`。raw 只能新增，不能修改或删除已有素材。
+
+项目：{project.name}
+任务来源：{source}
+任务标题：{item.title}
+任务说明：{item.description[:4000]}
+Agent 完成报告：
+{summary}
+
+用户复核说明：{notes[:3000]}
+代码变更摘要：{(item.diff_summary or "暂无")[:3000]}
+改动文件：
+{files}
+"""
+
+
+def capture_knowledge(item_id: str) -> None:
+    """Resume the completed Pi session to run the knowledge-capture skill."""
+    db = SessionLocal()
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is None or item.status != "done" or not item.session_id:
+            return
+        project = db.get(Project, item.project_id)
+        if project is None or not Path(project.repo_path).is_dir():
+            add_event(db, item.id, "knowledge_capture_failed", "未能触发沉淀：项目目录不存在")
+            db.commit()
+            return
+        review = db.query(Review).filter(Review.work_item_id == item.id).order_by(desc(Review.created_at)).first()
+        prompt = _knowledge_capture_prompt(item, project, review)
+        repo_path = project.repo_path
+        session_id = item.session_id
+        add_event(db, item.id, "knowledge_capture_started", "已触发 /沉淀，正在整理本轮开发结论")
+        db.commit()
+    finally:
+        db.close()
+
+    try:
+        result = subprocess.run(
+            [_pi_executable(), "--print", "--session-id", session_id, "--approve", prompt],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        output = (result.stdout or result.stderr or "").strip().replace("\n", " ")[:500]
+        message = "沉淀命令已执行完成" if result.returncode == 0 else f"沉淀命令执行失败：{output or result.returncode}"
+        kind = "knowledge_capture_done" if result.returncode == 0 else "knowledge_capture_failed"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        kind = "knowledge_capture_failed"
+        message = f"沉淀命令执行失败：{exc}"
+
+    db = SessionLocal()
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is not None:
+            add_event(db, item.id, kind, message)
+            db.commit()
+    finally:
+        db.close()
 
 
 class PiRuntime:
@@ -93,6 +280,7 @@ class PiRuntime:
         self.last_error = ""
         self.settled = False
         self.restarting = False
+        self.review_baseline: dict | None = None
 
     def start(self) -> None:
         command = [
@@ -262,7 +450,7 @@ class PiRuntime:
             item.status = "blocked"
             add_event(db, item.id, "blocked", blocker.title, {"blocker_id": blocker.id})
             db.commit()
-            _notify(f"任务《{item.title}》已阻塞：{blocker.title}")
+            _notify(_blocker_notification(item, blocker), telegram=True)
         finally:
             db.close()
 
@@ -299,7 +487,12 @@ class PiRuntime:
                 item.status = "blocked"
                 db.commit()
                 return
-            stat, changed_files, diff = collect_review(self.project.repo_path)
+            stat, changed_files, diff = collect_review(
+                self.project.repo_path,
+                self.review_baseline,
+                item,
+                run.started_at,
+            )
             final_text = self.final_text or "Pi 已完成执行，请检查变更。"
             run.status = "success"
             run.final_text = final_text
@@ -357,6 +550,18 @@ def _first_option(raw_options: str | None) -> str:
     return str(options[0]) if options else "允许"
 
 
+def _blocker_notification(item: WorkItem, blocker: Blocker) -> str:
+    return "\n".join(
+        [
+            f"任务《{item.title}》已阻塞：{blocker.title}",
+            "",
+            "Telegram 处理：",
+            f"/block {blocker.id} allow",
+            f"/block {blocker.id} reject <原因>",
+        ]
+    )
+
+
 _runtime_lock = threading.Lock()
 _runtimes: dict[str, PiRuntime] = {}
 
@@ -372,19 +577,103 @@ def _remove_runtime(item_id: str, runtime: PiRuntime | None = None) -> None:
             _runtimes.pop(item_id, None)
 
 
+def _codex_failure_context(db, item: WorkItem) -> str:
+    reviews = (
+        db.query(Review)
+        .filter(Review.work_item_id == item.id, Review.status == "rejected")
+        .order_by(Review.created_at)
+        .all()
+    )
+    sections = [
+        f"当前工作区改动摘要：{(item.diff_summary or '暂无')[:3000]}",
+        f"当前改动文件：{(item.changed_files or '暂无')[:3000]}",
+    ]
+    for index, review in enumerate(reviews[-3:], start=max(1, len(reviews) - 2)):
+        sections.append(
+            "\n".join(
+                [
+                    f"第 {index} 次 Pi 执行摘要：{(review.summary or '暂无')[:4000]}",
+                    f"第 {index} 次人工复核反馈：{(review.feedback or '暂无')[:4000]}",
+                ]
+            )
+        )
+    return "\n\n".join(sections)
+
+
+def schedule_codex_escalation(item_id: str) -> None:
+    thread = threading.Thread(target=_run_codex_escalation, args=(item_id,), name=f"codex-escalation-{item_id}", daemon=True)
+    thread.start()
+
+
+def _run_codex_escalation(item_id: str) -> None:
+    db = SessionLocal()
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is None or item.status != "running":
+            return
+        project = db.get(Project, item.project_id)
+        if project is None or not Path(project.repo_path).is_dir():
+            item.status = "queued"
+            item.error = None
+            add_event(db, item.id, "codex_escalation_failed", "Codex 协助诊断跳过：项目目录不存在")
+            db.commit()
+            return
+        context = _codex_failure_context(db, item)
+    finally:
+        db.close()
+
+    result = run_codex_escalation_diagnosis(item, project, context)
+    db = SessionLocal()
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is None or item.status != "running":
+            return
+        feedback = item.next_prompt or "请根据复核反馈继续修复。"
+        if result is None:
+            suffix = "Codex 协助诊断已禁用，本轮按原复核反馈继续。"
+            add_event(db, item.id, "codex_escalation_failed", suffix)
+        elif result.error:
+            suffix = f"{result.error}\n请按原复核反馈继续，不要等待 Codex。"
+            add_event(db, item.id, "codex_escalation_failed", result.error)
+        else:
+            suffix = (
+                "Codex 协助诊断结论（只读证据，Pi 仍是唯一写入者）：\n"
+                f"{result.summary}\n"
+                f"诊断文件：{result.artifact_path}"
+            )
+            add_event(
+                db,
+                item.id,
+                "codex_escalation_ready",
+                "Codex 协助诊断完成，Pi 将携带结论继续修复",
+                {"artifact_path": str(result.artifact_path) if result.artifact_path else None},
+            )
+        item.status = "queued"
+        item.next_prompt = f"{feedback}\n\n{suffix}"
+        item.error = None
+        db.commit()
+    except Exception:
+        logger.exception("Codex escalation handoff failed: {}", item_id)
+    finally:
+        db.close()
+
+
 def start_work_item(item_id: str) -> None:
     db = SessionLocal()
     runtime: PiRuntime | None = None
     try:
         item = db.get(WorkItem, item_id)
-        if item is None or item.status != "queued":
+        if item is None:
             return
         with _runtime_lock:
             existing_runtime = _runtimes.get(item.id)
         if existing_runtime:
-            item.status = "running"
-            add_event(db, item.id, "resumed", "检测到现有 Pi 会话，取消重复调度")
-            db.commit()
+            return
+        if not _claim_queued_work_item(db, item_id):
+            return
+        db.commit()
+        item = db.get(WorkItem, item_id)
+        if item is None:
             return
         project = db.get(Project, item.project_id)
         if project is None or not Path(project.repo_path).is_dir():
@@ -395,13 +684,14 @@ def start_work_item(item_id: str) -> None:
         session_id = item.session_id or uuid4().hex
         item.session_id = session_id
         prompt = build_task_prompt(item, project)
-        run = ExecutionRun(id=new_id(), work_item_id=item.id, session_id=session_id, prompt=prompt)
+        started_at = now()
+        run = ExecutionRun(id=new_id(), work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=started_at)
         db.add(run)
-        item.status = "running"
-        item.error = None
+        baseline = _record_review_baseline(db, item, project)
         add_event(db, item.id, "started", "Pi 已领取任务并开始执行", {"run_id": run.id})
         db.commit()
         runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
+        runtime.review_baseline = baseline
         with _runtime_lock:
             _runtimes[item.id] = runtime
         runtime.start()
@@ -511,12 +801,14 @@ def restart_pi_runtime(item_id: str) -> None:
         item.next_prompt = "Pi 已安全重启。请检查当前工作区和会话上下文，继续完成任务，并重新验证可能中断的操作。"
         prompt = build_task_prompt(item, project)
         item.next_prompt = None
-        run = ExecutionRun(id=new_id(), work_item_id=item.id, session_id=session_id, prompt=prompt)
+        run = ExecutionRun(id=new_id(), work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=now())
         db.add(run)
+        baseline = _record_review_baseline(db, item, project)
         add_event(db, item.id, "pi_restarted", "Pi 已安全重启并继续原会话", {"run_id": run.id})
         db.commit()
 
         new_runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
+        new_runtime.review_baseline = baseline
         with _runtime_lock:
             if _runtimes.get(item.id) not in {None, old_runtime}:
                 raise RuntimeError("任务已有新的 Pi 会话")
@@ -548,7 +840,7 @@ def retry_failed_item(item_id: str) -> None:
     db = SessionLocal()
     try:
         item = db.get(WorkItem, item_id)
-        if item is None or item.status not in {"failed", "sync_failed"}:
+        if item is None or item.status != "failed":
             raise ValueError("任务当前不能重试")
         item.status = "queued"
         item.error = None
@@ -611,13 +903,7 @@ class WorkbenchScheduler:
     def _dispatch(self) -> None:
         db = SessionLocal()
         try:
-            active_projects = {
-                project_id
-                for (project_id,) in db.query(WorkItem.project_id)
-                .filter(WorkItem.status.in_(ACTIVE_PROJECT_STATUSES))
-                .distinct()
-                .all()
-            }
+            active_items = db.query(WorkItem).filter(WorkItem.status.in_(ACTIVE_PROJECT_STATUSES)).all()
             candidates = (
                 db.query(WorkItem)
                 .filter(WorkItem.status == "queued")
@@ -626,9 +912,9 @@ class WorkbenchScheduler:
             )
             selected: list[str] = []
             for item in candidates:
-                if item.project_id in active_projects:
+                if _has_module_conflict(item, active_items):
                     continue
-                active_projects.add(item.project_id)
+                active_items.append(item)
                 selected.append(item.id)
         finally:
             db.close()
@@ -636,20 +922,32 @@ class WorkbenchScheduler:
             start_work_item(item_id)
 
 
-def _notify(message: str) -> None:
+def _has_module_conflict(candidate: WorkItem, active_items: list[WorkItem]) -> bool:
+    for active in active_items:
+        if active.project_id != candidate.project_id:
+            continue
+        if active.module_key is None or candidate.module_key is None or active.module_key == candidate.module_key:
+            return True
+    return False
+
+
+def _notify(message: str, telegram: bool = False) -> None:
     settings = get_settings()
     delivered = False
-    try:
-        if settings.telegram.enabled and settings.telegram.bot_token and settings.telegram.allowed_chat_ids:
+    if telegram and settings.telegram.enabled and settings.telegram.allowed_chat_ids:
+        try:
             from providers.telegram_push import push_telegram_message
 
             delivered = push_telegram_message(settings.telegram.allowed_chat_ids[0], message)
-        elif settings.wechat.enabled and settings.wechat.whitelist:
+        except Exception:
+            logger.exception("Telegram notification failed")
+    if not delivered and settings.wechat.enabled and settings.wechat.whitelist:
+        try:
             from providers.wechaty_provider import push_message
 
             delivered = push_message(settings.wechat.whitelist[0], message)
-    except Exception:
-        logger.exception("Workbench notification failed")
+        except Exception:
+            logger.exception("Wechat notification failed")
     if not delivered:
         _notify_macos(message)
 

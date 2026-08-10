@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
 from database.session import get_db
 from models.workbench import WorkItem
-from schemas import BlockerResponse, ProjectCreate, ReviewApprove, ReviewReject, WorkItemCreate
-from services.pi_workbench_service import reload_pi_resources, respond_to_blocker, restart_pi_runtime, retry_failed_item
+from schemas import BlockerResponse, ProjectCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate
+from services.pi_workbench_service import capture_knowledge, reload_pi_resources, respond_to_blocker, restart_pi_runtime, retry_failed_item, schedule_codex_escalation
 from services.redmine_service import RedmineError, fetch_attachment
 from services.workbench_service import (
     approve_review,
@@ -18,7 +18,9 @@ from services.workbench_service import (
     item_events,
     project_dict,
     reject_review,
+    retry_redmine_sync,
     snapshot,
+    update_module_key,
 )
 from settings import BASE_DIR
 
@@ -71,6 +73,15 @@ def work_item_detail(item_id: str, db: Session = Depends(get_db)) -> dict:
     return data
 
 
+@router.patch("/api/workbench/items/{item_id}/module")
+def update_work_item_module(item_id: str, payload: WorkItemModuleUpdate, db: Session = Depends(get_db)) -> dict[str, bool]:
+    item = db.get(WorkItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    update_module_key(db, item, payload.module_key)
+    return {"success": True}
+
+
 @router.get("/api/workbench/items/{item_id}/attachments/{attachment_id}")
 def work_item_attachment(item_id: str, attachment_id: int, db: Session = Depends(get_db)) -> FileResponse:
     item = db.get(WorkItem, item_id)
@@ -96,6 +107,25 @@ def retry_work_item(item_id: str) -> dict[str, bool]:
         retry_failed_item(item_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True}
+
+
+@router.post("/api/workbench/items/{item_id}/redmine/retry")
+def retry_work_item_redmine_sync(
+    item_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    item = db.get(WorkItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    try:
+        retry_redmine_sync(db, item)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RedmineError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    background_tasks.add_task(capture_knowledge, item.id)
     return {"success": True}
 
 
@@ -132,14 +162,21 @@ def reject_work_item(item_id: str, payload: ReviewReject, db: Session = Depends(
     if item is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     try:
-        reject_review(db, item, payload)
+        needs_codex = reject_review(db, item, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if needs_codex:
+        schedule_codex_escalation(item.id)
     return {"success": True}
 
 
 @router.post("/api/workbench/items/{item_id}/review/approve")
-def approve_work_item(item_id: str, payload: ReviewApprove, db: Session = Depends(get_db)) -> dict[str, bool]:
+def approve_work_item(
+    item_id: str,
+    payload: ReviewApprove,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
     item = db.get(WorkItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -149,4 +186,5 @@ def approve_work_item(item_id: str, payload: ReviewApprove, db: Session = Depend
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RedmineError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    background_tasks.add_task(capture_knowledge, item.id)
     return {"success": True}

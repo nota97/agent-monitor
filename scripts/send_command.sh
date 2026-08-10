@@ -8,7 +8,7 @@ fi
 
 USER_ID="${AGENT_MONITOR_USER_ID:-Lanlanlan_i99}"
 COMMAND="$*"
-URL="${AGENT_MONITOR_API:-http://127.0.0.1:8080}/api/wechat/command"
+URL="${AGENT_MONITOR_API:-http://127.0.0.1:18081}/api/wechat/command"
 
 python3 - "$URL" "$USER_ID" "$COMMAND" <<'PY'
 import json

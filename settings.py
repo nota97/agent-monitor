@@ -11,8 +11,8 @@ BASE_DIR = Path(__file__).resolve().parent
 
 
 class AppConfig(BaseModel):
-    host: str = "0.0.0.0"
-    port: int = 8080
+    host: str = "127.0.0.1"
+    port: int = 18081
     timezone: str = "Asia/Shanghai"
     database_url: str = "sqlite:///./database/sqlite.db"
 
@@ -57,6 +57,12 @@ class WorkbenchConfig(BaseModel):
     pi_bin: str = "pi"
     poll_seconds: float = 2.0
     redmine_mcp_command: str = "/Users/gali/Documents/Codex/2026-07-17/code/outputs/redmine-mcp/run-redmine-mcp.zsh"
+    codex_escalation_enabled: bool = True
+    codex_escalation_rejection_threshold: int = 3
+    codex_bin: str = "codex"
+    codex_node_bin: str | None = None
+    codex_escalation_timeout_seconds: int = 300
+    review_image_retention_days: int = 30
 
 
 class Settings(BaseModel):

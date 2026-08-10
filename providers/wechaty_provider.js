@@ -10,7 +10,7 @@ const qrcodeTerminal = require('qrcode-terminal');
 const config = yaml.load(fs.readFileSync('config.yaml', 'utf8'));
 const appConfig = config.app || {};
 const wechatConfig = config.wechat || {};
-const apiBase = process.env.AGENT_MONITOR_API || `http://127.0.0.1:${appConfig.port || 8080}`;
+const apiBase = process.env.AGENT_MONITOR_API || `http://127.0.0.1:${appConfig.port || 18081}`;
 const pushPort = Number(process.env.WECHATY_PUSH_PORT || 18080);
 const whitelist = new Set(wechatConfig.whitelist || []);
 if (wechatConfig.allow_file_helper) whitelist.add('filehelper');

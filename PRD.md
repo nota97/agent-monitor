@@ -581,15 +581,7 @@ GET /api/logs/{agent_name}?lines=100
 GET /api/logs/{agent_name}/health
 ```
 
-### 11.4 任务 API
-
-```http
-POST /api/tasks
-GET /api/tasks
-GET /api/tasks/{task_id}
-```
-
-### 11.5 微信 API
+### 11.4 微信 API
 
 ```http
 POST /api/wechat/command
@@ -633,8 +625,8 @@ POST /api/wechat/push
 
 ```yaml
 app:
-  host: 0.0.0.0
-  port: 8080
+  host: 127.0.0.1
+  port: 18081
   timezone: Asia/Shanghai
 
 wechat:
@@ -699,7 +691,7 @@ logs/
 ## 15.1 服务启动
 
 ```bash
-uvicorn app:app --host 0.0.0.0 --port 8080
+uvicorn app:app --host 127.0.0.1 --port 18081
 ```
 
 ## 15.2 一键启动脚本
@@ -711,10 +703,8 @@ uvicorn app:app --host 0.0.0.0 --port 8080
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app:app --host 0.0.0.0 --port 8080
+scripts/bootstrap.sh
+exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port 18081
 ```
 
 ## 15.3 launchd
@@ -770,7 +760,6 @@ launchctl load ~/Library/LaunchAgents/com.agent.monitor.plist
 
 - `/api/status` 能返回系统状态
 - `/api/screenshot/desktop` 能生成截图
-- `/api/tasks` 能提交任务
 - 微信命令能映射到正确 API
 
 ### 16.3 验收测试

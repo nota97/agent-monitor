@@ -39,6 +39,7 @@ class WorkItem(Base):
     source_snapshot: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
     priority: Mapped[int] = mapped_column(Integer, default=50, index=True)
+    module_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
     prompt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     next_prompt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     session_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
@@ -96,6 +97,18 @@ class Review(Base):
     hours: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ReviewImageArtifact(Base):
+    __tablename__ = "review_image_artifacts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    review_id: Mapped[str] = mapped_column(ForeignKey("reviews.id"), index=True)
+    path: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class TaskEvent(Base):

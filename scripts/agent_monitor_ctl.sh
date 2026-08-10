@@ -14,8 +14,9 @@ load_env() {
     set +a
   fi
   export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
-  if [ ! -d .venv ]; then
-    python3.12 -m venv .venv
+  if [ ! -x .venv/bin/python ]; then
+    echo "缺少已安装的运行环境，请先执行 scripts/bootstrap.sh" >&2
+    exit 1
   fi
 }
 
@@ -30,8 +31,7 @@ start_backend() {
     echo "backend 已运行 pid=$(cat "$PID_DIR/backend.pid")"
     return
   fi
-  source "$ROOT/.venv/bin/activate"
-  nohup uvicorn app:app --host 0.0.0.0 --port 8080 >> "$LOG_DIR/backend.out.log" 2>> "$LOG_DIR/backend.err.log" &
+  nohup "$ROOT/.venv/bin/uvicorn" app:app --host 127.0.0.1 --port 18081 >> "$LOG_DIR/backend.out.log" 2>> "$LOG_DIR/backend.err.log" &
   echo $! > "$PID_DIR/backend.pid"
   echo "backend started pid=$!"
 }
@@ -42,8 +42,7 @@ start_telegram() {
     echo "telegram 已运行 pid=$(cat "$PID_DIR/telegram.pid")"
     return
   fi
-  source "$ROOT/.venv/bin/activate"
-  nohup env PYTHONPATH=. python providers/telegram_provider.py >> "$LOG_DIR/telegram.out.log" 2>> "$LOG_DIR/telegram.err.log" &
+  nohup env PYTHONPATH=. "$ROOT/.venv/bin/python" providers/telegram_provider.py >> "$LOG_DIR/telegram.out.log" 2>> "$LOG_DIR/telegram.err.log" &
   echo $! > "$PID_DIR/telegram.pid"
   echo "telegram started pid=$!"
 }

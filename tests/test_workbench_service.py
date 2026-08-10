@@ -1,11 +1,12 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from datetime import datetime, timedelta, timezone
 
 from database.session import Base
-from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
-from schemas import ProjectCreate, ReviewApprove, ReviewReject, WorkItemCreate
+from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
+from schemas import ProjectCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
 from services.redmine_service import normalize_issue
-from services.workbench_service import approve_review, create_project, create_work_item, reject_review, snapshot
+from services.workbench_service import approve_review, cleanup_review_images, create_project, create_work_item, reject_review, retry_redmine_sync, snapshot, update_module_key
 
 
 def make_db():
@@ -31,6 +32,95 @@ def test_local_work_item_enters_queue(tmp_path):
     assert data["counts"]["queued"] == 1
     assert data["items"][0]["title"] == "修复校验"
     assert data["items"][0]["session_id"] is None
+
+
+def test_work_item_keeps_normalized_module_key(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Demo", repo_path=str(tmp_path)))
+    item = create_work_item(
+        db,
+        WorkItemCreate(project_id=project.id, title="修复校验", module_key=" 出口复运匹配 "),
+    )
+
+    assert item.module_key == "出口复运匹配"
+    assert snapshot(db)["items"][0]["module_key"] == "出口复运匹配"
+
+
+def test_workbench_prompt_auto_rebases_non_conflicting_fuyun_changes(tmp_path):
+    from services.workbench_service import build_task_prompt
+
+    project = Project(name="Fuyun Demo", repo_path=str(tmp_path))
+    item = WorkItem(id="item-fuyun", project_id=1, title="调整表单字段")
+
+    prompt = build_task_prompt(item, project)
+
+    assert "外部变更不涉及本任务目标字段时" in prompt
+    assert "payload_path" in prompt
+
+
+def test_workbench_prompt_keeps_pi_reviewer_after_codex_escalation(tmp_path):
+    from services.workbench_service import build_task_prompt
+
+    project = Project(name="Scout Demo", repo_path=str(tmp_path))
+    item = WorkItem(id="item-scout", project_id=1, title="定位接口")
+
+    prompt = build_task_prompt(item, project, "涉及 src/api.py")
+
+    assert "Codex 协助诊断结论" in prompt
+    assert "不替代也不重复 Pi 自身的 reviewer 流程" in prompt
+
+
+def test_completed_items_sort_by_completion_time_not_priority(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Done Demo", repo_path=str(tmp_path)))
+    completed_at = datetime.now(timezone.utc)
+    older = WorkItem(
+        id="done-older",
+        project_id=project.id,
+        title="较早完成",
+        status="done",
+        priority=100,
+        completed_at=completed_at - timedelta(minutes=5),
+    )
+    newer = WorkItem(
+        id="done-newer",
+        project_id=project.id,
+        title="较晚完成",
+        status="done",
+        priority=1,
+        completed_at=completed_at,
+    )
+    db.add_all([older, newer])
+    db.commit()
+
+    completed = [item for item in snapshot(db)["items"] if item["status"] == "done"]
+
+    assert [item["id"] for item in completed] == ["done-newer", "done-older"]
+
+
+def test_module_lock_only_conflicts_with_same_project_and_module():
+    from services.pi_workbench_service import _has_module_conflict
+
+    active = WorkItem(id="active", project_id=1, title="表单任务", status="review", module_key="出口制单")
+    other_module = WorkItem(id="other", project_id=1, title="列表任务", status="queued", module_key="出口复运")
+    same_module = WorkItem(id="same", project_id=1, title="表单任务二", status="queued", module_key="出口制单")
+    unspecified = WorkItem(id="unspecified", project_id=1, title="未知模块", status="queued")
+    other_project = WorkItem(id="project-2", project_id=2, title="其他项目", status="queued", module_key="出口制单")
+
+    assert _has_module_conflict(other_module, [active]) is False
+    assert _has_module_conflict(same_module, [active]) is True
+    assert _has_module_conflict(unspecified, [active]) is True
+    assert _has_module_conflict(other_project, [active]) is False
+
+
+def test_module_key_can_be_updated_to_project_lock(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Demo", repo_path=str(tmp_path)))
+    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="修复校验", module_key="出口复运"))
+
+    update_module_key(db, item, None)
+
+    assert item.module_key is None
 
 
 def test_redmine_work_item_uses_issue_snapshot(tmp_path, monkeypatch):
@@ -80,6 +170,85 @@ def test_review_rejects_back_to_queue_then_local_approval_finishes(tmp_path):
     approve_review(db, item, ReviewApprove(resolution_notes="验证通过"))
     assert item.status == "done"
     assert review.status == "approved"
+
+
+def test_third_review_rejection_starts_codex_escalation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Escalation Demo", repo_path=str(tmp_path)))
+    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="连续失败任务"))
+    reviews = [
+        Review(id="review-1", work_item_id=item.id, run_id="run-1", status="rejected", summary="第一次"),
+        Review(id="review-2", work_item_id=item.id, run_id="run-2", status="rejected", summary="第二次"),
+        Review(id="review-3", work_item_id=item.id, run_id="run-3", status="pending", summary="第三次"),
+    ]
+    db.add_all(reviews)
+    item.status = "review"
+    db.commit()
+    monkeypatch.setattr(
+        "services.workbench_service.get_settings",
+        lambda: SimpleNamespace(workbench=SimpleNamespace(codex_escalation_enabled=True, codex_escalation_rejection_threshold=3)),
+    )
+
+    needs_codex = reject_review(db, item, ReviewReject(feedback="仍未通过"))
+
+    assert needs_codex is True
+    assert item.status == "running"
+    assert "Codex 正在分析" in item.error
+    assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="codex_escalation_started").count() == 1
+
+
+def test_review_rejection_saves_pasted_image_for_pi(tmp_path, monkeypatch):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Image Review", repo_path=str(tmp_path)))
+    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="带图复核任务"))
+    run = ExecutionRun(id="run-image", work_item_id=item.id, session_id="session-image", prompt="do it", status="success")
+    review = Review(id="review-image", work_item_id=item.id, run_id=run.id, summary="已完成")
+    db.add_all([run, review])
+    item.status = "review"
+    db.commit()
+    monkeypatch.setattr("services.workbench_service.REVIEW_IMAGE_DIR", tmp_path / "review-images")
+
+    reject_review(
+        db,
+        item,
+        ReviewReject(
+            feedback="截图中的字段仍然没有显示",
+            images=[ReviewImage(data_url="data:image/png;base64,aW1hZ2U=")],
+        ),
+    )
+
+    image_path = next((tmp_path / "review-images" / item.id).iterdir())
+    assert image_path.read_bytes() == b"image"
+    assert str(image_path) in item.next_prompt
+    assert str(image_path) in review.feedback
+    artifact = db.query(ReviewImageArtifact).one()
+    assert artifact.sha256
+    assert artifact.size_bytes == 5
+
+
+def test_review_image_cleanup_marks_expired_artifact(tmp_path, monkeypatch):
+    db = make_db()
+    monkeypatch.setattr("services.workbench_service.REVIEW_IMAGE_DIR", tmp_path / "review-images")
+    image_path = tmp_path / "expired.png"
+    image_path.write_bytes(b"expired")
+    artifact = ReviewImageArtifact(
+        id="image-1",
+        review_id="review-1",
+        path=str(image_path),
+        sha256="x" * 64,
+        size_bytes=7,
+        created_at=datetime.now(timezone.utc) - timedelta(days=31),
+    )
+    db.add(artifact)
+    db.commit()
+
+    deleted = cleanup_review_images(db, datetime.now(timezone.utc))
+
+    assert deleted == 1
+    assert image_path.exists() is False
+    assert artifact.deleted_at is not None
 
 
 def test_normalize_redmine_issue():
@@ -227,6 +396,74 @@ def test_restart_pi_runtime_reuses_session(tmp_path, monkeypatch):
     assert "安全重启" in current_runtime.prompt
 
 
+def test_work_item_starts_pi_without_codex_before_escalation(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Scout Handoff", repo_path=str(tmp_path))
+    db.add(project)
+    db.commit()
+    item = WorkItem(id="item-scout", project_id=project.id, title="定位接口", status="queued")
+    db.add(item)
+    db.commit()
+    db.close()
+
+    class Runtime:
+        instances = []
+
+        def __init__(self, item_id, run_id, project, session_id, prompt):
+            self.item_id = item_id
+            self.run_id = run_id
+            self.prompt = prompt
+            self.instances.append(self)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service, "PiRuntime", Runtime)
+    try:
+        pi_workbench_service.start_work_item("item-scout")
+    finally:
+        pi_workbench_service._remove_runtime("item-scout")
+
+    db = factory()
+    assert Runtime.instances and "Codex 协助诊断结论" not in Runtime.instances[0].prompt
+
+
+def test_codex_escalation_hands_diagnosis_to_next_pi_run(tmp_path, monkeypatch):
+    from services.codex_scout_service import CodexEscalationResult
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Escalation Handoff", repo_path=str(tmp_path))
+    item = WorkItem(id="item-escalation", project_id=1, title="诊断任务", status="running", next_prompt="第三次复核反馈")
+    reviews = [
+        Review(id=f"review-{index}", work_item_id=item.id, run_id=f"run-{index}", status="rejected", summary=f"第{index}次")
+        for index in range(1, 4)
+    ]
+    db.add_all([project, item, *reviews])
+    db.commit()
+    item_id = item.id
+    db.close()
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(
+        pi_workbench_service,
+        "run_codex_escalation_diagnosis",
+        lambda item, project, context: CodexEscalationResult(summary="建议先复现接口返回值", artifact_path=tmp_path / "diagnosis.md"),
+    )
+
+    pi_workbench_service._run_codex_escalation(item_id)
+
+    db = factory()
+    recovered = db.get(WorkItem, item_id)
+    assert recovered.status == "queued"
+    assert "建议先复现接口返回值" in recovered.next_prompt
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_ready").count() == 1
+
+
 def test_redmine_review_approval_resolves_issue(tmp_path, monkeypatch):
     db = make_db()
     project = create_project(db, ProjectCreate(name="Resolve Demo", repo_path=str(tmp_path)))
@@ -273,3 +510,78 @@ def test_redmine_review_approval_allows_omitting_hours(tmp_path, monkeypatch):
 
     assert item.status == "done"
     assert called == {"issue_id": 456, "hours": None}
+
+
+def test_retry_redmine_sync_does_not_requeue_pi(tmp_path, monkeypatch):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Sync Demo", repo_path=str(tmp_path)))
+    item = WorkItem(id="item-sync", project_id=project.id, title="同步任务", external_id=456, status="sync_failed", result_summary="开发已完成")
+    run = ExecutionRun(id="run-sync", work_item_id=item.id, session_id="session-sync", prompt="do it", status="success")
+    review = Review(
+        id="review-sync",
+        work_item_id=item.id,
+        run_id=run.id,
+        status="pending",
+        resolution_notes="修复说明",
+        hours=1.0,
+    )
+    db.add_all([item, run, review])
+    db.commit()
+    calls = []
+    monkeypatch.setattr("services.workbench_service.resolve_issue", lambda issue_id, notes, hours: calls.append((issue_id, notes, hours)))
+
+    retry_redmine_sync(db, item)
+
+    assert calls == [(456, "修复说明", 1.0)]
+    assert item.status == "done"
+    assert review.status == "approved"
+
+
+def test_knowledge_capture_resumes_completed_pi_session(tmp_path, monkeypatch):
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Knowledge Demo", repo_path=str(tmp_path))
+    item = WorkItem(
+        id="item-knowledge",
+        project_id=1,
+        title="沉淀测试任务",
+        description="验证任务完成后触发沉淀",
+        status="done",
+        session_id="session-knowledge",
+        result_summary="已完成改动并通过验证",
+        changed_files="src/demo.py",
+    )
+    review = Review(
+        id="review-knowledge",
+        work_item_id=item.id,
+        run_id="run-knowledge",
+        status="approved",
+        summary="已完成",
+        resolution_notes="用户验证通过",
+    )
+    db.add_all([project, item, review])
+    db.commit()
+    item_id = item.id
+    db.close()
+    calls = []
+
+    class Result:
+        returncode = 0
+        stdout = "本次无值得沉淀的内容"
+        stderr = ""
+
+    monkeypatch.setattr("services.pi_workbench_service.SessionLocal", factory)
+    monkeypatch.setattr("services.pi_workbench_service._pi_executable", lambda: "pi")
+    monkeypatch.setattr(
+        "services.pi_workbench_service.subprocess.run",
+        lambda command, **kwargs: calls.append((command, kwargs)) or Result(),
+    )
+    from services.pi_workbench_service import capture_knowledge
+
+    capture_knowledge(item_id)
+
+    assert calls[0][0][:5] == ["pi", "--print", "--session-id", "session-knowledge", "--approve"]
+    assert calls[0][0][-1].startswith("/沉淀")
+    db = factory()
+    kinds = [event.kind for event in db.query(TaskEvent).filter_by(work_item_id=item_id).all()]
+    assert kinds == ["knowledge_capture_started", "knowledge_capture_done"]
