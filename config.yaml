@@ -59,10 +59,10 @@ workbench:
   enabled: true
   pi_bin: pi
   poll_seconds: 2
-  redmine_mcp_command: /Users/gali/Documents/Codex/2026-07-17/code/outputs/redmine-mcp/run-redmine-mcp.zsh
+  redmine_mcp_command: ""
   codex_escalation_enabled: true
   codex_escalation_rejection_threshold: 3
-  codex_bin: /Users/gali/.nvm/versions/node/v22.19.0/bin/codex
-  codex_node_bin: /Users/gali/.nvm/versions/node/v22.19.0/bin
+  codex_bin: codex
+  codex_node_bin: null
   codex_escalation_timeout_seconds: 300
   review_image_retention_days: 30

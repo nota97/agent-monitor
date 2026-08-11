@@ -7,17 +7,17 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/gali/JobProjects/wx/agent-monitor/scripts/start.sh</string>
+    <string>__AGENT_MONITOR_DIR__/scripts/start.sh</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor</string>
+  <string>__AGENT_MONITOR_DIR__</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor/logs/launchd.out.log</string>
+  <string>__AGENT_MONITOR_DIR__/logs/launchd.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor/logs/launchd.err.log</string>
+  <string>__AGENT_MONITOR_DIR__/logs/launchd.err.log</string>
 </dict>
 </plist>

@@ -721,18 +721,18 @@ exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port 18081
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/gali/JobProjects/wx/agent-monitor/scripts/start.sh</string>
+    <string>/path/to/agent-monitor/scripts/start.sh</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor</string>
+  <string>/path/to/agent-monitor</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor/logs/launchd.out.log</string>
+  <string>/path/to/agent-monitor/logs/launchd.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor/logs/launchd.err.log</string>
+  <string>/path/to/agent-monitor/logs/launchd.err.log</string>
 </dict>
 </plist>
 ```

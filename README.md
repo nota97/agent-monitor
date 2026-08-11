@@ -319,7 +319,7 @@ claude -p "<任务内容>"
 ### 1. 安装或升级依赖
 
 ```bash
-cd /Users/gali/JobProjects/wx/agent-monitor
+cd /path/to/agent-monitor
 scripts/bootstrap.sh
 ```
 
@@ -507,18 +507,18 @@ curl -X POST http://127.0.0.1:18081/api/wechat/command \
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/gali/JobProjects/wx/agent-monitor/scripts/start.sh</string>
+    <string>/path/to/agent-monitor/scripts/start.sh</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor</string>
+  <string>/path/to/agent-monitor</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor/logs/launchd.out.log</string>
+  <string>/path/to/agent-monitor/logs/launchd.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/gali/JobProjects/wx/agent-monitor/logs/launchd.err.log</string>
+  <string>/path/to/agent-monitor/logs/launchd.err.log</string>
 </dict>
 </plist>
 ```

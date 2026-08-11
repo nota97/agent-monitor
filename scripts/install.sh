@@ -4,7 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p database logs screenshots
 scripts/bootstrap.sh
-cp scripts/com.agent.monitor.plist ~/Library/LaunchAgents/com.agent.monitor.plist
-cp scripts/com.agent.monitor.telegram.plist ~/Library/LaunchAgents/com.agent.monitor.telegram.plist
-launchctl load ~/Library/LaunchAgents/com.agent.monitor.plist
-launchctl load ~/Library/LaunchAgents/com.agent.monitor.telegram.plist
+project_dir="$(pwd -P)"
+launch_agents_dir="$HOME/Library/LaunchAgents"
+mkdir -p "$launch_agents_dir"
+
+for plist in com.agent.monitor.plist com.agent.monitor.telegram.plist; do
+  sed "s|__AGENT_MONITOR_DIR__|$project_dir|g" "scripts/$plist" > "$launch_agents_dir/$plist"
+done
+
+launchctl load "$launch_agents_dir/com.agent.monitor.plist"
+launchctl load "$launch_agents_dir/com.agent.monitor.telegram.plist"

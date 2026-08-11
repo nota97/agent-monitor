@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 logs/*.log
 database/*.db
+database/*.db-*
 screenshots/*.png
 .DS_Store
 node_modules/
@@ -13,3 +14,4 @@ npm-debug.log*
 database/runtime_state.json
 screenshots/*.jpg
 agent-monitor.memory-card.json
+data/
