@@ -1,10 +1,10 @@
-# WeChat Agent Monitor
+# Agent Monitor
 
-运行在 Mac Mini 上的个人 Agent 监控系统。通过个人微信发送指令，即可查看和管理本机运行的 AI Agent。
+运行在 Mac 上的个人 Agent Workbench 与 Telegram 命令控制器：用浏览器管理 AI 开发任务，用 Telegram 在不打开电脑时查看任务、处理复核和解除阻塞。
 
-> 定位：轻量级本机 Agent 运维助手，不是 AI 聊天机器人，不是 OpenClaw，不是 Agent 编排平台。
+> 定位：轻量级本机 Agent 运维助手，不是 AI 聊天机器人、OpenClaw 或 Agent 编排平台。Telegram 是推荐的远程控制入口；Wechaty 仅作为兼容桥接。
 
-## Agent Workbench
+## Workbench：任务派发与人工复核
 
 浏览器打开 `http://127.0.0.1:18081/workbench`，可以按项目管理 Pi 开发任务：
 
@@ -38,6 +38,19 @@ workbench:
 Redmine 凭证由 MCP 服务管理，不保存在工作台数据库中。
 
 首次安装或升级依赖执行 `scripts/bootstrap.sh`；日常 launchd 启动只加载已固定的 `.venv`，不会联网安装依赖。
+
+## Telegram 命令控制
+
+Telegram Bot 是 Workbench 的远程控制面，适合在任务等待复核或阻塞确认时处理：
+
+- `/reviews`：列出待人工复核的任务与完成摘要
+- `/review <任务ID>`：查看完成报告、Diff 摘要和改动文件
+- `/blocks`：列出等待确认的阻塞项
+- `/block <阻塞ID> allow [处理说明]`：允许 Pi 继续执行
+- `/block <阻塞ID> reject <原因>`：拒绝当前操作并停止任务
+- `状态`、`任务列表`、`截图`、`claude <任务内容>`、`codex <任务内容>`：查看本机状态、任务或派发后台任务
+
+所有 Telegram 命令均受 `allowed_chat_ids` 白名单保护；Workbench 页面和 API 仍只监听本机地址。
 
 ## 功能
 
@@ -361,7 +374,7 @@ chmod +x scripts/start.sh
 ./scripts/start.sh
 ```
 
-## Telegram Bot
+## Telegram Bot 配置
 
 推荐入口。Telegram Bot 不依赖 Web 微信，稳定性比 Wechaty 更好。
 
@@ -448,6 +461,11 @@ claude日志
 codex日志
 任务列表
 claude 分析订单模块
+/reviews
+/review <任务ID>
+/blocks
+/block <阻塞ID> allow 已确认
+/block <阻塞ID> reject 不允许修改该配置
 ```
 
 ## Wechaty Bridge
