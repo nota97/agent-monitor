@@ -1,3 +1,6 @@
+import subprocess
+
+from providers.telegram_provider import TelegramProvider
 from providers.telegram_text import TELEGRAM_TEXT_LIMIT, split_telegram_text
 
 
@@ -19,3 +22,41 @@ def test_telegram_text_prefers_line_breaks():
     chunks = split_telegram_text(text)
     assert len(chunks) > 1
     assert "第一行" in chunks[0]
+
+
+def test_send_text_uses_curl_network_retries(monkeypatch):
+    provider = object.__new__(TelegramProvider)
+    provider.telegram_base = "https://api.telegram.org/bottest"
+    calls = []
+    monkeypatch.setattr(
+        "providers.telegram_provider.subprocess.run",
+        lambda command, **kwargs: calls.append((command, kwargs)) or subprocess.CompletedProcess(command, 0, "{}", ""),
+    )
+
+    provider._send_text("chat-1", "复核详情")
+
+    command, kwargs = calls[0]
+    assert command[0] == "curl"
+    assert "--retry-all-errors" in command
+    assert "text=复核详情" in command
+    assert kwargs["timeout"] == 100
+
+
+def test_get_updates_uses_curl_network_retries(monkeypatch):
+    provider = object.__new__(TelegramProvider)
+    provider.telegram_base = "https://api.telegram.org/bottest"
+    provider.offset = 42
+    calls = []
+    monkeypatch.setattr(
+        "providers.telegram_provider.subprocess.run",
+        lambda command, **kwargs: calls.append((command, kwargs))
+        or subprocess.CompletedProcess(command, 0, '{"ok":true,"result":[{"update_id":42}]}', ""),
+    )
+
+    updates = provider._get_updates()
+
+    command, kwargs = calls[0]
+    assert updates == [{"update_id": 42}]
+    assert "--retry-all-errors" in command
+    assert "offset=42" in command
+    assert kwargs["timeout"] == 90

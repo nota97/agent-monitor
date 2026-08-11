@@ -72,9 +72,14 @@ def test_macos_notification_passes_message_as_argument(monkeypatch):
 
 def test_blocker_notification_includes_telegram_commands():
     item = type("Item", (), {"title": "测试任务"})()
-    blocker = type("Blocker", (), {"id": "blocker-1", "title": "需要确认"})()
+    blocker = type(
+        "Blocker",
+        (),
+        {"id": "blocker-1", "title": "危险命令确认", "message": "rm -f /tmp/test"},
+    )()
 
     message = pi_workbench_service._blocker_notification(item, blocker)
 
+    assert "具体内容：\nrm -f /tmp/test" in message
     assert "/block blocker-1 allow" in message
     assert "/block blocker-1 reject <原因>" in message

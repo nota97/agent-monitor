@@ -51,7 +51,11 @@ def test_telegram_blocks_lists_confirmation_commands(monkeypatch):
                 "items": [
                     {
                         "title": "测试任务",
-                        "blocker": {"id": "blocker-1", "title": "需要确认"},
+                        "blocker": {
+                            "id": "blocker-1",
+                            "title": "危险命令确认",
+                            "message": "rm -f /tmp/test",
+                        },
                     }
                 ]
             }
@@ -59,4 +63,5 @@ def test_telegram_blocks_lists_confirmation_commands(monkeypatch):
     monkeypatch.setattr("providers.telegram_provider.requests.get", lambda *args, **kwargs: Response())
 
     assert provider._handle_block_command("chat-1", "/blocks") is True
+    assert "具体内容：rm -f /tmp/test" in provider.messages[0][1]
     assert "/block blocker-1 allow" in provider.messages[0][1]

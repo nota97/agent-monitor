@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from services.screenshot_service import _window_bounds
+from services.screenshot_service import _wait_for_complete_screenshot, _window_bounds
 
 
 @patch("services.screenshot_service.subprocess.run")
@@ -27,3 +27,21 @@ def test_window_bounds_rejects_unexpected_output(mock_run):
 
     with pytest.raises(RuntimeError, match="窗口坐标解析失败"):
         _window_bounds("iTerm2", "com.googlecode.iterm2")
+
+
+def test_wait_for_complete_screenshot_requires_stable_file_size(monkeypatch):
+    class GrowingPath:
+        sizes = iter([100, 200, 300, 300, 300, 300, 300, 300])
+
+        def exists(self):
+            return True
+
+        def stat(self):
+            return type("Stat", (), {"st_size": next(self.sizes)})()
+
+    sleeps = []
+    monkeypatch.setattr("services.screenshot_service.time.sleep", lambda seconds: sleeps.append(seconds))
+
+    _wait_for_complete_screenshot(GrowingPath(), 10)
+
+    assert len(sleeps) == 7

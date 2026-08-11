@@ -118,3 +118,4 @@ class ReviewReject(BaseModel):
 class ReviewApprove(BaseModel):
     resolution_notes: str = Field(default="", max_length=20000)
     hours: float | None = Field(default=None, ge=0.1, le=24)
+    resolve_redmine: bool = True

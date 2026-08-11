@@ -157,6 +157,8 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
         prompt=payload.prompt.strip() if payload.prompt else None,
     )
     db.add(item)
+    # TaskEvent has only the foreign-key ID, so flush the parent before adding it.
+    db.flush()
     add_event(db, item.id, "created", "任务已加入待执行队列")
     db.commit()
     db.refresh(item)
@@ -181,15 +183,36 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
     {escalation_context}
 
 执行要求：
-1. 先读取项目规范并复现或确认需求，再做最小必要改动。
-2. 使用命令行测试或脚本验证，不使用浏览器自动化。
-3. 浮云对象在写入前发生版本变化时，先重新读取当前对象并与任务基线比较；外部变更不涉及本任务目标字段时，以当前快照重建完整候选后继续，只有目标字段冲突、对象不一致或无法安全重建候选时才请求用户处理。
-4. 浮云大 JSON 候选保存在项目 work/ 目录，使用 fuyun_write 的 payload_path 提交；不得通过 Bash 读取凭证或将 token、payload 粘贴到会话。
-5. 遇到其他权限、信息或环境阻塞时，明确请求用户处理，不要猜测绕过。
-6. 不提交、不推送、不合并、不部署，也不要更新 Redmine 状态或登记工时。
-7. 完成后说明：改动内容、验证命令及结果、遗留风险，供用户复核。
-8. Codex 协助诊断仅提供第三次复核驳回后的排障证据，不替代也不重复 Pi 自身的 reviewer 流程。
+1. 先确认本任务需求。
+2. 浮云读写统一使用 Pi 当前已注册的 `fuyun_*` 工具并遵守其门禁，工作台不重复定义具体写入协议。
+3. 遇到其他权限、信息或环境阻塞时，明确请求用户处理，不要猜测绕过。
+4. 不提交、不推送、不合并、不部署，也不要更新 Redmine 状态或登记工时。
+5. 完成后说明：改动内容、验证命令及结果、遗留风险，供用户复核。
+6. 完成报告必须包含独立的 `## 浮云平台变更` 段落。仅记录本任务实际写入浮云平台的表单、列表、对象或元数据，写清名称/编码、ID、版本变化和具体属性；Git 代码、测试和 work/ 文件不得写入该段落。没有平台写入时写 `- 无（仅代码改动或只读排查）`。
+7. Codex 协助诊断仅提供第三次复核驳回后的排障证据，不替代也不重复 Pi 自身的 reviewer 流程。
 """
+
+
+def extract_fuyun_change_summary(result_summary: str | None) -> str | None:
+    if not result_summary:
+        return None
+    lines = result_summary.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        heading = line.strip().lstrip("#").strip().strip("*").strip().rstrip("：:")
+        if heading == "浮云平台变更":
+            start = index + 1
+            break
+    if start is None:
+        return "历史任务未记录结构化的浮云平台变更。"
+    section = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith("#") or (stripped.startswith("**") and stripped.endswith("**")):
+            break
+        section.append(line)
+    content = "\n".join(section).strip()
+    return content or "无浮云平台变更。"
 
 
 def latest_review(db: Session, item_id: str) -> Review | None:
@@ -230,6 +253,7 @@ def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> di
         "module_key": item.module_key,
         "session_id": item.session_id,
         "result_summary": item.result_summary,
+        "fuyun_change_summary": extract_fuyun_change_summary(item.result_summary),
         "diff_summary": item.diff_summary,
         "changed_files": (item.changed_files or "").splitlines(),
         "error": item.error,
@@ -383,15 +407,18 @@ def approve_review(db: Session, item: WorkItem, payload: ReviewApprove) -> None:
     if review is None:
         raise ValueError("未找到复核记录")
 
-    notes = payload.resolution_notes.strip() or item.result_summary or f"完成：{item.title}"
-    if item.external_id:
+    notes = payload.resolution_notes.strip()
+    if not notes:
+        notes = f"已完成并验证：{item.title}" if item.external_id else item.result_summary or f"完成：{item.title}"
+    hours = payload.hours if payload.resolve_redmine else None
+    if item.external_id and payload.resolve_redmine:
         try:
-            resolve_issue(item.external_id, notes, payload.hours)
+            resolve_issue(item.external_id, notes, hours)
         except Exception as exc:
             item.status = "sync_failed"
             item.error = str(exc)
             review.resolution_notes = notes
-            review.hours = payload.hours
+            review.hours = hours
             add_event(db, item.id, "redmine_sync_failed", "复核已通过，但 Redmine 更新失败", {"error": str(exc)})
             db.commit()
             raise
@@ -399,12 +426,15 @@ def approve_review(db: Session, item: WorkItem, payload: ReviewApprove) -> None:
     now = datetime.now().astimezone()
     review.status = "approved"
     review.resolution_notes = notes
-    review.hours = payload.hours
+    review.hours = hours
     review.decided_at = now
     item.status = "done"
     item.error = None
     item.completed_at = now
-    add_event(db, item.id, "completed", "复核通过，任务已完成")
+    message = "复核通过，任务已完成"
+    if item.external_id and not payload.resolve_redmine:
+        message += "；Redmine 保持原状态"
+    add_event(db, item.id, "completed", message, {"redmine_resolved": bool(item.external_id and payload.resolve_redmine)})
     db.commit()
 
 

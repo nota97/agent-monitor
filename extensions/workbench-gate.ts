@@ -4,9 +4,7 @@ import { Type } from "typebox";
 
 const protectedTools = new Set(["resolve_redmine_issue", "resolve_redmine_issues", "log_redmine_time"]);
 const guardedCommands = [
-	/\bsudo\b/i,
-	/\brm\s+(-[^\s]*r|--recursive)/i,
-	/\bgit\s+(push|clean|reset\s+--hard)\b/i,
+	/\bgit\s+push\b/i,
 	/\b(npm|pnpm|yarn|pip|pip3|brew)\s+(install|add)\b/i,
 	/\b(launchctl|docker|kubectl|ssh|scp|rsync)\b/i,
 ];

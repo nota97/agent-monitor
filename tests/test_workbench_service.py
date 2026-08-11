@@ -6,7 +6,7 @@ from database.session import Base
 from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
 from schemas import ProjectCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
 from services.redmine_service import normalize_issue
-from services.workbench_service import approve_review, cleanup_review_images, create_project, create_work_item, reject_review, retry_redmine_sync, snapshot, update_module_key
+from services.workbench_service import approve_review, cleanup_review_images, create_project, create_work_item, extract_fuyun_change_summary, item_dict, reject_review, retry_redmine_sync, snapshot, update_module_key
 
 
 def make_db():
@@ -34,6 +34,19 @@ def test_local_work_item_enters_queue(tmp_path):
     assert data["items"][0]["session_id"] is None
 
 
+def test_local_work_item_enters_queue_with_sqlite_foreign_keys(tmp_path):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+    db = sessionmaker(bind=engine)()
+    project = create_project(db, ProjectCreate(name="Foreign Key Demo", repo_path=str(tmp_path)))
+
+    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="修复校验"))
+
+    assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="created").count() == 1
+
+
 def test_work_item_keeps_normalized_module_key(tmp_path):
     db = make_db()
     project = create_project(db, ProjectCreate(name="Demo", repo_path=str(tmp_path)))
@@ -46,7 +59,7 @@ def test_work_item_keeps_normalized_module_key(tmp_path):
     assert snapshot(db)["items"][0]["module_key"] == "出口复运匹配"
 
 
-def test_workbench_prompt_auto_rebases_non_conflicting_fuyun_changes(tmp_path):
+def test_workbench_prompt_delegates_fuyun_gates_to_pi(tmp_path):
     from services.workbench_service import build_task_prompt
 
     project = Project(name="Fuyun Demo", repo_path=str(tmp_path))
@@ -54,8 +67,51 @@ def test_workbench_prompt_auto_rebases_non_conflicting_fuyun_changes(tmp_path):
 
     prompt = build_task_prompt(item, project)
 
-    assert "外部变更不涉及本任务目标字段时" in prompt
-    assert "payload_path" in prompt
+    assert "`fuyun_*` 工具并遵守其门禁" in prompt
+    assert "工作台不重复定义具体写入协议" in prompt
+    assert "payload_path" not in prompt
+
+
+def test_workbench_prompt_requires_structured_fuyun_changes(tmp_path):
+    from services.workbench_service import build_task_prompt
+
+    project = Project(name="Fuyun Report", repo_path=str(tmp_path))
+    item = WorkItem(id="item-report", project_id=1, title="调整表单")
+
+    prompt = build_task_prompt(item, project)
+
+    assert "## 浮云平台变更" in prompt
+    assert "Git 代码、测试和 work/ 文件不得写入该段落" in prompt
+    assert "- 无（仅代码改动或只读排查）" in prompt
+
+
+def test_extract_fuyun_change_summary_stops_at_next_section():
+    summary = """已完成调整。
+
+## 浮云平台变更
+- 表单 `tDemoForm`（ID `100`）：版本 8 -> 9
+- `agentNameEn.required`：true -> false
+
+## 验证结果
+- 回读通过
+"""
+
+    assert extract_fuyun_change_summary(summary) == (
+        "- 表单 `tDemoForm`（ID `100`）：版本 8 -> 9\n"
+        "- `agentNameEn.required`：true -> false"
+    )
+
+
+def test_item_dict_marks_legacy_report_without_structured_fuyun_changes(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Legacy Report", repo_path=str(tmp_path)))
+    item = WorkItem(id="item-legacy", project_id=project.id, title="旧任务", result_summary="只修改了后端代码")
+    db.add(item)
+    db.commit()
+
+    data = item_dict(db, item, project)
+
+    assert data["fuyun_change_summary"] == "历史任务未记录结构化的浮云平台变更。"
 
 
 def test_workbench_prompt_keeps_pi_reviewer_after_codex_escalation(tmp_path):
@@ -510,6 +566,58 @@ def test_redmine_review_approval_allows_omitting_hours(tmp_path, monkeypatch):
 
     assert item.status == "done"
     assert called == {"issue_id": 456, "hours": None}
+
+
+def test_redmine_review_approval_uses_concise_default_notes(tmp_path, monkeypatch):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Concise Notes", repo_path=str(tmp_path)))
+    item = WorkItem(
+        id="item-concise",
+        project_id=project.id,
+        title="修复表单校验",
+        external_id=456,
+        status="review",
+        result_summary="这是一段很长的 Agent 完成报告，不应该默认回填到 Redmine。",
+    )
+    run = ExecutionRun(id="run-concise", work_item_id=item.id, session_id="session-concise", prompt="do it", status="success")
+    review = Review(id="review-concise", work_item_id=item.id, run_id=run.id, summary=item.result_summary)
+    db.add_all([item, run, review])
+    db.commit()
+    called = {}
+    monkeypatch.setattr(
+        "services.workbench_service.resolve_issue",
+        lambda issue_id, notes, hours: called.update(issue_id=issue_id, notes=notes, hours=hours),
+    )
+
+    approve_review(db, item, ReviewApprove())
+
+    assert called["notes"] == "已完成并验证：修复表单校验"
+    assert "Agent 完成报告" not in called["notes"]
+
+
+def test_redmine_review_approval_can_leave_issue_open(tmp_path, monkeypatch):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Framework Handoff", repo_path=str(tmp_path)))
+    item = WorkItem(id="item-handoff", project_id=project.id, title="等待框架组处理", external_id=456, status="review")
+    run = ExecutionRun(id="run-handoff", work_item_id=item.id, session_id="session-handoff", prompt="do it", status="success")
+    review = Review(id="review-handoff", work_item_id=item.id, run_id=run.id, summary="当前任务已完成")
+    db.add_all([item, run, review])
+    db.commit()
+    calls = []
+    monkeypatch.setattr("services.workbench_service.resolve_issue", lambda *args: calls.append(args))
+
+    approve_review(
+        db,
+        item,
+        ReviewApprove(resolution_notes="当前处理已完成，后续由框架组跟进", hours=1.0, resolve_redmine=False),
+    )
+
+    assert item.status == "done"
+    assert review.status == "approved"
+    assert review.hours is None
+    assert calls == []
+    event = db.query(TaskEvent).filter_by(work_item_id=item.id, kind="completed").one()
+    assert "Redmine 保持原状态" in event.message
 
 
 def test_retry_redmine_sync_does_not_requeue_pi(tmp_path, monkeypatch):

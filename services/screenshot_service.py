@@ -54,9 +54,21 @@ def _run_snipaste(path: Path, rect: tuple[int, int, int, int] | None = None) -> 
     cmd.extend(["-o", str(path)])
 
     subprocess.run(cmd, check=True, timeout=5)
-    for _ in range(max(cfg.block_seconds * 10, 10)):
-        if path.exists() and path.stat().st_size > 0:
-            return
+    _wait_for_complete_screenshot(path, max(cfg.block_seconds * 10, 10))
+
+
+def _wait_for_complete_screenshot(path: Path, attempts: int) -> None:
+    last_size = 0
+    stable_checks = 0
+    for _ in range(attempts):
+        size = path.stat().st_size if path.exists() else 0
+        if size > 0 and size == last_size:
+            stable_checks += 1
+            if stable_checks >= 5:
+                return
+        else:
+            stable_checks = 0
+        last_size = size
         time.sleep(0.1)
     raise RuntimeError("Snipaste 截图失败，请确认 Snipaste 已启动且拥有屏幕录制权限")
 

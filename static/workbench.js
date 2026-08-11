@@ -215,7 +215,6 @@ async function openItem(itemId, quiet = false) {
 
 function detailHtml(item) {
   const source = item.external_id ? `REDMINE #${item.external_id}` : "LOCAL TASK";
-  const files = item.changed_files?.filter(Boolean) || [];
   const events = item.events || [];
   const visibleEvents = events.slice(0, 8);
   const olderEvents = events.slice(8);
@@ -223,13 +222,13 @@ function detailHtml(item) {
     <div class="detail-head-copy"><small>${source} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)} · 更新于 ${relativeTime(item.updated_at)}</p></div>
     <button class="icon-button" data-sheet-close>×</button>
   </header>
-  ${sessionHtml(item)}
-  ${moduleHtml(item)}
   ${actionHtml(item)}
-  <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
   ${item.result_summary ? `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${escapeHtml(item.result_summary)}</div></section>` : ""}
-  ${item.diff_summary ? `<section class="detail-section"><h3>代码变更</h3><div class="summary-box">${escapeHtml(item.diff_summary)}</div>${files.length ? `<div class="file-list">${files.map((file) => `<code>${escapeHtml(file)}</code>`).join("")}</div>` : ""}${item.review?.diff_text ? `<details class="diff-details"><summary>查看完整差异</summary><pre>${escapeHtml(item.review.diff_text)}</pre></details>` : ""}</section>` : ""}
-  <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>`;
+  ${item.fuyun_change_summary ? `<section class="detail-section"><h3>浮云平台变更</h3><div class="summary-box">${escapeHtml(item.fuyun_change_summary)}</div></section>` : ""}
+  <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
+  <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>
+  ${sessionHtml(item)}
+  ${moduleHtml(item)}`;
 }
 
 function moduleHtml(item) {
@@ -284,12 +283,12 @@ function actionHtml(item) {
       <div class="action-row"><button class="button secondary" data-blocker="reject" data-id="${item.blocker.id}">拒绝</button><button class="button primary" data-blocker="approve" data-id="${item.blocker.id}">允许并继续</button></div></section>`;
   }
   if (["review", "sync_failed"].includes(item.status)) {
-    const notes = item.review?.resolution_notes || item.result_summary || "";
+    const notes = item.review?.resolution_notes || "";
     if (item.status === "sync_failed") {
       return `<section class="action-panel"><h3>Redmine 同步失败</h3><p>${escapeHtml(item.error || "修改已复核通过，请重试 Redmine 同步。")}</p>
         <textarea id="resolutionNotes" rows="4" placeholder="问题修复说明">${escapeHtml(notes)}</textarea>
         ${item.external_id ? '<input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="实际工时（可选，不填则不登记）">' : ""}
-        <div class="action-row"><button class="button primary" data-redmine-retry="${item.id}">重试同步</button></div></section>`;
+        <div class="action-row"><button class="button secondary" data-review="approve" data-skip-redmine="true" data-id="${item.id}">完成任务，保留 Redmine 状态</button><button class="button primary" data-redmine-retry="${item.id}">重试同步</button></div></section>`;
     }
     return `<section class="action-panel review-panel"><h3>等待你的复核</h3><p>根据实际验证结果选择下一步。验证不通过时，补充信息会发送给同一个 Pi 会话继续修改。</p>
       <div class="review-choice reject-choice">
@@ -301,9 +300,9 @@ function actionHtml(item) {
       </div>
       <div class="review-divider"><span>或</span></div>
       <div class="review-choice approve-choice">
-        <div class="review-choice-head"><strong>验证通过</strong><span>确认解决说明后完成任务；工时可选。</span></div>
-        <textarea id="resolutionNotes" rows="4" placeholder="问题修复说明">${escapeHtml(notes)}</textarea>
-        ${item.external_id ? '<input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="实际工时（可选，不填则不登记）">' : ""}
+        <div class="review-choice-head"><strong>验证通过</strong><span>可选补充一句 Redmine 说明；留空自动使用简短完成说明。</span></div>
+        <textarea id="resolutionNotes" rows="2" placeholder="补充到 Redmine 的说明（可选）">${escapeHtml(notes)}</textarea>
+        ${item.external_id ? '<label class="redmine-sync-option"><input id="resolveRedmine" type="checkbox" checked><span><strong>同步 Redmine 为已解决</strong></span></label><input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="工时（可选）">' : ""}
         <div class="action-row"><button class="button primary" data-review="approve" data-id="${item.id}" data-redmine="${item.external_id || ""}">通过并完成</button></div>
       </div>
     </section>`;
@@ -424,9 +423,10 @@ async function handleAction(target) {
     await request(`/api/workbench/blockers/${target.dataset.id}/respond`, { method: "POST", body: JSON.stringify({ approved: target.dataset.blocker === "approve", value }) });
     showToast("处理结果已发送给 Pi");
   } else if (target.dataset.review === "approve") {
+    const resolveRedmine = target.dataset.skipRedmine !== "true" && ($("#resolveRedmine")?.checked ?? true);
     const hours = $("#resolutionHours")?.value;
-    await request(`/api/workbench/items/${target.dataset.id}/review/approve`, { method: "POST", body: JSON.stringify({ resolution_notes: $("#resolutionNotes")?.value || "", hours: hours ? Number(hours) : null }) });
-    showToast("复核已通过，任务完成");
+    await request(`/api/workbench/items/${target.dataset.id}/review/approve`, { method: "POST", body: JSON.stringify({ resolution_notes: $("#resolutionNotes")?.value || "", hours: resolveRedmine && hours ? Number(hours) : null, resolve_redmine: resolveRedmine }) });
+    showToast(resolveRedmine ? "复核已通过，任务完成" : "任务已完成，Redmine 保持原状态");
   } else if (target.dataset.redmineRetry) {
     await request(`/api/workbench/items/${target.dataset.redmineRetry}/redmine/retry`, { method: "POST", body: "{}" });
     showToast("Redmine 已同步，任务完成");
@@ -505,6 +505,13 @@ document.addEventListener("click", async (event) => {
 
 document.addEventListener("change", (event) => {
   if (event.target.id === "reviewImageInput") addReviewImages(event.target.files || []);
+  if (event.target.id === "resolveRedmine") {
+    const hours = $("#resolutionHours");
+    if (hours) {
+      hours.disabled = !event.target.checked;
+      if (!event.target.checked) hours.value = "";
+    }
+  }
 });
 
 document.addEventListener("paste", (event) => {

@@ -551,15 +551,18 @@ def _first_option(raw_options: str | None) -> str:
 
 
 def _blocker_notification(item: WorkItem, blocker: Blocker) -> str:
-    return "\n".join(
+    lines = [f"任务《{item.title}》已阻塞：{blocker.title}"]
+    if blocker.message:
+        lines.extend(["", "具体内容：", blocker.message])
+    lines.extend(
         [
-            f"任务《{item.title}》已阻塞：{blocker.title}",
             "",
             "Telegram 处理：",
             f"/block {blocker.id} allow",
             f"/block {blocker.id} reject <原因>",
         ]
     )
+    return "\n".join(lines)
 
 
 _runtime_lock = threading.Lock()

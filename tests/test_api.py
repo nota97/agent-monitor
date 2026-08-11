@@ -27,8 +27,8 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20260809-15" in page.text
-    assert "workbench.css?v=20260808-14" in page.text
+    assert "workbench.js?v=20260811-20" in page.text
+    assert "workbench.css?v=20260811-20" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
     assert 'name="module_key"' in page.text
@@ -38,6 +38,12 @@ def test_workbench_page_and_snapshot():
     assert 'id="reviewImageInput"' in script.text
     assert "请填写本次实际工时" not in script.text
     assert "实际工时（可选，不填则不登记）" in script.text
+    assert 'id="resolutionNotes" rows="2"' in script.text
+    assert "补充到 Redmine 的说明（可选）" in script.text
+    assert "可选补充一句 Redmine 说明" in script.text
+    assert 'id="resolveRedmine"' in script.text
+    assert "resolve_redmine: resolveRedmine" in script.text
+    assert "完成任务，保留 Redmine 状态" in script.text
     assert 'data-pi-action="reload"' in script.text
     assert 'data-pi-action="restart"' in script.text
     assert "data-redmine-retry" in script.text
@@ -47,7 +53,10 @@ def test_workbench_page_and_snapshot():
     assert "data-column-toggle" in script.text
     assert "function renderDescription(item)" in script.text
     assert "signature === state.boardSignature" in script.text
-    assert script.text.index("${actionHtml(item)}") < script.text.index("任务说明")
+    assert script.text.index("${actionHtml(item)}") < script.text.index("Agent 完成报告")
+    assert script.text.index("Agent 完成报告") < script.text.index("任务说明")
+    assert script.text.index("执行记录") < script.text.index("${sessionHtml(item)}")
+    assert script.text.index("${sessionHtml(item)}") < script.text.index("${moduleHtml(item)}")
 
 
 def test_workbench_rejects_non_local_client():

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -44,13 +45,30 @@ class TelegramProvider:
                 time.sleep(3)
 
     def _get_updates(self) -> list[dict[str, Any]]:
-        response = requests.get(
-            f"{self.telegram_base}/getUpdates",
-            params={"offset": self.offset, "timeout": 30, "allowed_updates": '["message"]'},
-            timeout=35,
+        result = subprocess.run(
+            [
+                "curl",
+                "--retry", "2",
+                "--retry-all-errors",
+                "--retry-delay", "1",
+                "--connect-timeout", "10",
+                "--max-time", "40",
+                "--fail-with-body",
+                "--silent",
+                "--show-error",
+                "--get",
+                "--data-urlencode", f"offset={self.offset}",
+                "--data-urlencode", "timeout=30",
+                "--data-urlencode", 'allowed_updates=["message"]',
+                f"{self.telegram_base}/getUpdates",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
         )
-        response.raise_for_status()
-        payload = response.json()
+        if result.returncode != 0:
+            raise RuntimeError(_redact_error(RuntimeError(result.stderr.strip())))
+        payload = json.loads(result.stdout)
         if not payload.get("ok"):
             raise RuntimeError(payload)
         return payload.get("result", [])
@@ -91,8 +109,7 @@ class TelegramProvider:
         result = self._call_agent_monitor(chat_id, text)
         if result.get("type") == "image" and result.get("path"):
             if text in {"claude截图", "codex截图", "chrome截图", "cursor截图"}:
-                parts = self._split_image_vertical(Path(result["path"]))
-                self._send_document(chat_id, parts[-1], text)
+                self._send_photo(chat_id, result["path"], text)
             elif text.endswith("截图") and text != "截图":
                 self._send_document(chat_id, Path(result["path"]), result.get("content") or "截图原图")
             else:
@@ -121,6 +138,12 @@ class TelegramProvider:
                         "",
                         f"任务：{item.get('title', '未命名任务')}",
                         f"原因：{blocker.get('title', '需要确认')}",
+                    ]
+                )
+                if blocker.get("message"):
+                    lines.append(f"具体内容：{blocker['message']}")
+                lines.extend(
+                    [
                         f"允许：/block {blocker['id']} allow",
                         f"拒绝：/block {blocker['id']} reject <原因>",
                     ]
@@ -240,12 +263,27 @@ class TelegramProvider:
 
     def _send_text(self, chat_id: str, text: str) -> None:
         for chunk in split_telegram_text(text):
-            response = requests.post(
-                f"{self.telegram_base}/sendMessage",
-                json={"chat_id": chat_id, "text": chunk},
-                timeout=20,
+            result = subprocess.run(
+                [
+                    "curl",
+                    "--retry", "3",
+                    "--retry-all-errors",
+                    "--retry-delay", "1",
+                    "--connect-timeout", "10",
+                    "--max-time", "30",
+                    "--fail-with-body",
+                    "--silent",
+                    "--show-error",
+                    "--data-urlencode", f"chat_id={chat_id}",
+                    "--data-urlencode", f"text={chunk}",
+                    f"{self.telegram_base}/sendMessage",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=100,
             )
-            response.raise_for_status()
+            if result.returncode != 0:
+                raise RuntimeError(_redact_error(RuntimeError(result.stderr.strip())))
 
     def _send_photo(self, chat_id: str, path: str, caption: str) -> None:
         file_path = Path(path)
@@ -254,45 +292,44 @@ class TelegramProvider:
             return
 
         photo_path = self._make_telegram_preview(file_path)
-        try:
-            with photo_path.open("rb") as file:
-                response = requests.post(
-                    f"{self.telegram_base}/sendPhoto",
-                    data={"chat_id": chat_id, "caption": caption[:1000]},
-                    files={"photo": file},
-                    timeout=60,
-                )
-            response.raise_for_status()
-        except requests.HTTPError:
-            logger.warning("sendPhoto 失败，改用 sendDocument: {} {}", response.status_code, response.text[:500])
-            self._send_document(chat_id, file_path, caption)
+        result = subprocess.run(
+            [
+                "curl",
+                "--retry", "3",
+                "--retry-all-errors",
+                "--retry-delay", "1",
+                "--connect-timeout", "10",
+                "--max-time", "30",
+                "--fail-with-body",
+                "--silent",
+                "--show-error",
+                "--form", f"chat_id={chat_id}",
+                "--form", f"caption={caption[:1000]}",
+                "--form", f"photo=@{photo_path};type=image/jpeg",
+                f"{self.telegram_base}/sendPhoto",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=100,
+        )
+        if result.returncode != 0:
+            logger.warning("sendPhoto 失败: {}", _redact_error(RuntimeError(result.stderr.strip())))
+            self._send_text(chat_id, "截图生成成功，但图片发送失败，请重试截图命令")
 
-    def _split_image_vertical(self, file_path: Path) -> list[Path]:
+    def _make_telegram_preview(self, file_path: Path) -> Path:
+        preview_path = file_path.with_name(f"telegram-{file_path.stem}.jpg")
         try:
             info = subprocess.run(
-                ["sips", "-g", "pixelHeight", str(file_path)],
+                ["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(file_path)],
                 check=True,
                 capture_output=True,
                 text=True,
                 timeout=10,
             ).stdout
-            height = int([line for line in info.splitlines() if "pixelHeight" in line][0].split(":")[-1].strip())
-            half = height // 2
-            top = file_path.with_name(f"{file_path.stem}-top.png")
-            bottom = file_path.with_name(f"{file_path.stem}-bottom.png")
-            subprocess.run(["sips", "-c", str(half), "99999", str(file_path), "--out", str(top)], check=True, capture_output=True, timeout=30)
-            subprocess.run(["sips", "-c", str(height - half), "99999", "--cropOffset", str(half), "0", str(file_path), "--out", str(bottom)], check=True, capture_output=True, timeout=30)
-            if top.exists() and bottom.exists():
-                return [top, bottom]
-        except Exception as exc:
-            logger.warning("拆分截图失败，发送原图: {}", _redact_error(exc))
-        return [file_path]
-
-    def _make_telegram_preview(self, file_path: Path) -> Path:
-        preview_path = file_path.with_name(f"telegram-{file_path.stem}.jpg")
-        try:
+            dimensions = [int(line.split(":")[-1].strip()) for line in info.splitlines() if "pixel" in line]
+            resize = ["-Z", "1600"] if dimensions and max(dimensions) > 1600 else []
             subprocess.run(
-                ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "85", "-Z", "4096", str(file_path), "--out", str(preview_path)],
+                ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "65", *resize, str(file_path), "--out", str(preview_path)],
                 check=True,
                 capture_output=True,
                 timeout=30,
