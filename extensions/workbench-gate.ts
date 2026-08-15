@@ -1,13 +1,8 @@
-import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { commandConfirmationReason, writeConfirmationReason } from "./workbench-gate-policy.mjs";
 
 const protectedTools = new Set(["resolve_redmine_issue", "resolve_redmine_issues", "log_redmine_time"]);
-const guardedCommands = [
-	/\bgit\s+push\b/i,
-	/\b(npm|pnpm|yarn|pip|pip3|brew)\s+(install|add)\b/i,
-	/\b(launchctl|docker|kubectl|ssh|scp|rsync)\b/i,
-];
 
 export default function workbenchGate(pi: ExtensionAPI) {
 	pi.registerCommand("workbench-reload", {
@@ -25,16 +20,12 @@ export default function workbenchGate(pi: ExtensionAPI) {
 		let reason: string | undefined;
 		if (event.toolName === "bash") {
 			const command = String(event.input.command ?? "");
-			if (guardedCommands.some((pattern) => pattern.test(command))) reason = `执行受限命令：\n${command}`;
+			reason = commandConfirmationReason(command);
 		}
 
 		if (event.toolName === "edit" || event.toolName === "write") {
 			const target = String(event.input.path ?? event.input.file_path ?? "");
-			if (target) {
-				const resolved = path.resolve(ctx.cwd, target);
-				const relative = path.relative(ctx.cwd, resolved);
-				if (relative.startsWith("..") || path.isAbsolute(relative)) reason = `修改项目目录外文件：\n${resolved}`;
-			}
+			if (target) reason = writeConfirmationReason(target, ctx.cwd);
 		}
 
 		if (!reason) return undefined;
