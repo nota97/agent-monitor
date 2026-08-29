@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -55,14 +55,18 @@ class SecurityConfig(BaseModel):
 class WorkbenchConfig(BaseModel):
     enabled: bool = True
     pi_bin: str = "pi"
+    rclaude_bin: str = "rclaude"
     poll_seconds: float = 2.0
     redmine_mcp_command: str = ""
     codex_escalation_enabled: bool = True
-    codex_escalation_rejection_threshold: int = 3
+    review_escalation_executor: Literal["codex", "rclaude"] = "codex"
+    codex_escalation_rejection_threshold: int = 1
     codex_bin: str = "codex"
     codex_node_bin: str | None = None
-    codex_escalation_timeout_seconds: int = 300
+    codex_escalation_timeout_seconds: int = 900
     review_image_retention_days: int = 30
+    work_package_archive_days: int = 7
+    knowledge_base_path: str = str(Path.home() / "GALIXXX")
 
 
 class Settings(BaseModel):

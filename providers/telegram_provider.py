@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -22,8 +24,32 @@ def _redact_error(exc: Exception) -> str:
     return text
 
 
+def _ensure_proxy_environment() -> None:
+    if any(os.getenv(name) for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")):
+        return
+    if sys.platform != "darwin":
+        return
+    try:
+        result = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, text=True, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return
+    values = dict(re.findall(r"^\s*(HTTPSEnable|HTTPSProxy|HTTPSPort)\s*:\s*(\S+)\s*$", result.stdout, re.MULTILINE))
+    if values.get("HTTPSEnable") != "1" or not values.get("HTTPSProxy") or not values.get("HTTPSPort"):
+        return
+    proxy = f"http://{values['HTTPSProxy']}:{values['HTTPSPort']}"
+    os.environ["http_proxy"] = proxy
+    os.environ["https_proxy"] = proxy
+    os.environ.setdefault("no_proxy", "127.0.0.1,localhost")
+    logger.info("Telegram provider using macOS system proxy {}:{}", values["HTTPSProxy"], values["HTTPSPort"])
+
+
+def _curl_url_config(url: str) -> str:
+    return f'url = "{url}"\n'
+
+
 class TelegramProvider:
     def __init__(self) -> None:
+        _ensure_proxy_environment()
         settings = get_settings()
         self.token = os.getenv("TELEGRAM_BOT_TOKEN") or settings.telegram.bot_token
         if not self.token:
@@ -51,6 +77,7 @@ class TelegramProvider:
                 "--retry", "2",
                 "--retry-all-errors",
                 "--retry-delay", "1",
+                "--retry-max-time", "45",
                 "--connect-timeout", "10",
                 "--max-time", "40",
                 "--fail-with-body",
@@ -60,11 +87,12 @@ class TelegramProvider:
                 "--data-urlencode", f"offset={self.offset}",
                 "--data-urlencode", "timeout=30",
                 "--data-urlencode", 'allowed_updates=["message"]',
-                f"{self.telegram_base}/getUpdates",
+                "--config", "-",
             ],
+            input=_curl_url_config(f"{self.telegram_base}/getUpdates"),
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=60,
         )
         if result.returncode != 0:
             raise RuntimeError(_redact_error(RuntimeError(result.stderr.strip())))
@@ -204,6 +232,7 @@ class TelegramProvider:
                         f"任务：{item.get('title', '未命名任务')}",
                         f"ID：{item['id']}",
                         f"摘要：{_truncate(summary, 700)}",
+                        *( [f"失败原因：{_truncate(item['error'], 400)}"] if item.get("error") else [] ),
                         f"详情：/review {item['id']}",
                     ]
                 )
@@ -240,10 +269,12 @@ class TelegramProvider:
             "完成报告：",
             _truncate(item.get("result_summary") or "暂无完成摘要", 3500),
         ]
+        if item.get("error"):
+            lines.extend(["", "失败原因：", _truncate(item["error"], 1200)])
         if item.get("diff_summary"):
-            lines.extend(["", "代码变更：", _truncate(item["diff_summary"], 1200)])
+            lines.extend(_diff_summary_lines(item["diff_summary"]))
         if files:
-            lines.extend(["", "改动文件：", _truncate("\n".join(files), 1200)])
+            lines.extend(["", f"改动文件（{len(files)} 个）：", _truncate("\n".join(files), 1200)])
         self._send_text(chat_id, "\n".join(lines))
         return True
 
@@ -269,6 +300,7 @@ class TelegramProvider:
                     "--retry", "3",
                     "--retry-all-errors",
                     "--retry-delay", "1",
+                    "--retry-max-time", "45",
                     "--connect-timeout", "10",
                     "--max-time", "30",
                     "--fail-with-body",
@@ -276,11 +308,12 @@ class TelegramProvider:
                     "--show-error",
                     "--data-urlencode", f"chat_id={chat_id}",
                     "--data-urlencode", f"text={chunk}",
-                    f"{self.telegram_base}/sendMessage",
+                    "--config", "-",
                 ],
+                input=_curl_url_config(f"{self.telegram_base}/sendMessage"),
                 capture_output=True,
                 text=True,
-                timeout=100,
+                timeout=60,
             )
             if result.returncode != 0:
                 raise RuntimeError(_redact_error(RuntimeError(result.stderr.strip())))
@@ -298,6 +331,7 @@ class TelegramProvider:
                 "--retry", "3",
                 "--retry-all-errors",
                 "--retry-delay", "1",
+                "--retry-max-time", "45",
                 "--connect-timeout", "10",
                 "--max-time", "30",
                 "--fail-with-body",
@@ -306,11 +340,12 @@ class TelegramProvider:
                 "--form", f"chat_id={chat_id}",
                 "--form", f"caption={caption[:1000]}",
                 "--form", f"photo=@{photo_path};type=image/jpeg",
-                f"{self.telegram_base}/sendPhoto",
+                "--config", "-",
             ],
+            input=_curl_url_config(f"{self.telegram_base}/sendPhoto"),
             capture_output=True,
             text=True,
-            timeout=100,
+            timeout=60,
         )
         if result.returncode != 0:
             logger.warning("sendPhoto 失败: {}", _redact_error(RuntimeError(result.stderr.strip())))
@@ -354,6 +389,31 @@ class TelegramProvider:
 def _truncate(value: object, limit: int) -> str:
     text = str(value).strip()
     return text if len(text) <= limit else f"{text[:limit]}…"
+
+
+_LARGE_CHANGE_LINES = 300
+
+
+def _diff_change_lines(diff_summary: str) -> int:
+    total = 0
+    for insertions, deletions in re.findall(r"(\d+) insertions?\(\+\)|(\d+) deletions?\(-\)", diff_summary):
+        total += int(insertions or 0) + int(deletions or 0)
+    return total
+
+
+def _diff_summary_lines(diff_summary: object) -> list[str]:
+    text = str(diff_summary).strip()
+    lines = ["", "代码变更：", _truncate(text, 1200)]
+    if len(text) > 1200:
+        tail = text.splitlines()[-1].strip()
+        if re.search(r"\d+ files? changed", tail):
+            lines.append(f"[代码变更摘要已截断；全部改动：{tail}]")
+        else:
+            lines.append("[代码变更摘要已截断，完整内容见工作台]")
+    changed = _diff_change_lines(text)
+    if changed > _LARGE_CHANGE_LINES:
+        lines.append(f"⚠️ 改动较大（±{changed} 行），建议到工作台网页复核完整 diff")
+    return lines
 
 
 if __name__ == "__main__":

@@ -86,9 +86,19 @@ class ProjectCreate(BaseModel):
     color: str = Field(default="#0a84ff", pattern=r"^#[0-9a-fA-F]{6}$")
 
 
+class ProjectTemplateCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    directory_name: str = Field(min_length=1, max_length=100)
+    project_type: Literal["fuyun", "xdo", "general"] = "general"
+    redmine_project_id: str | None = Field(default=None, max_length=100)
+    color: str = Field(default="#0a84ff", pattern=r"^#[0-9a-fA-F]{6}$")
+
+
 class WorkItemCreate(BaseModel):
     project_id: int
     redmine_issue_id: int | None = Field(default=None, ge=1)
+    mode: Literal["investigate", "change", "delivery"] | None = None
+    executor: Literal["pi", "rclaude"] = "pi"
     title: str | None = Field(default=None, max_length=300)
     description: str = Field(default="", max_length=20000)
     priority: int = Field(default=50, ge=0, le=100)
@@ -102,7 +112,11 @@ class WorkItemModuleUpdate(BaseModel):
 
 class BlockerResponse(BaseModel):
     approved: bool
-    value: str | None = Field(default=None, max_length=10000)
+    value: str | None = Field(default=None, max_length=500000)
+
+
+class WorkItemSupplement(BaseModel):
+    message: str = Field(min_length=1, max_length=20000)
 
 
 class ReviewImage(BaseModel):
@@ -119,3 +133,4 @@ class ReviewApprove(BaseModel):
     resolution_notes: str = Field(default="", max_length=20000)
     hours: float | None = Field(default=None, ge=0.1, le=24)
     resolve_redmine: bool = True
+    commit_and_push: bool = False

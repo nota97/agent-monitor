@@ -6,6 +6,7 @@ const columns = [
   { key: "done", label: "已完成", color: "#5e5ce6" },
 ];
 
+const projectOrderStorageKey = "workbench-project-order";
 const state = {
   snapshot: { projects: [], items: [], counts: {} },
   projectId: null,
@@ -18,6 +19,7 @@ const state = {
 };
 let toastTimer;
 let reviewImages = [];
+let draggedProjectId = null;
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -56,8 +58,21 @@ async function request(url, options = {}) {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || `请求失败 (${response.status})`);
+  if (!response.ok) throw new Error(formatRequestError(data.detail) || `请求失败 (${response.status})`);
   return data;
+}
+
+function formatRequestError(detail) {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((item) => {
+      if (typeof item === "string") return item;
+      const location = Array.isArray(item?.loc) ? `（${item.loc.join(".")}）` : "";
+      return `${item?.msg || item?.message || JSON.stringify(item)}${location}`;
+    }).join("；");
+  }
+  if (detail && typeof detail === "object") return detail.message || detail.msg || JSON.stringify(detail);
+  return "";
 }
 
 async function refresh({ quiet = false } = {}) {
@@ -105,18 +120,43 @@ function renderProjects() {
   const items = state.snapshot.items;
   const allActive = state.projectId === null;
   const all = `<button class="project-item ${allActive ? "active" : ""}" data-project="all"><span class="project-dot" style="background:#636366"></span>所有项目<small>${items.length}</small></button>`;
-  $("#projectList").innerHTML = all + state.snapshot.projects.map((project) => {
+  $("#projectList").innerHTML = all + orderedProjects().map((project) => {
     const count = items.filter((item) => item.project_id === project.id).length;
-    return `<button class="project-item ${state.projectId === project.id ? "active" : ""}" data-project="${project.id}"><span class="project-dot" style="background:${escapeHtml(project.color)}"></span>${escapeHtml(project.name)}<small>${count}</small></button>`;
+    return `<button class="project-item ${state.projectId === project.id ? "active" : ""}" data-project="${project.id}" draggable="true"><span class="project-dot" style="background:${escapeHtml(project.color)}"></span>${escapeHtml(project.name)}<small>${count}</small></button>`;
   }).join("");
+}
+
+function orderedProjects() {
+  const savedOrder = JSON.parse(localStorage.getItem(projectOrderStorageKey) || "[]");
+  const positions = new Map(savedOrder.map((id, index) => [Number(id), index]));
+  return [...state.snapshot.projects].sort((left, right) => {
+    const leftPosition = positions.get(left.id) ?? Number.MAX_SAFE_INTEGER;
+    const rightPosition = positions.get(right.id) ?? Number.MAX_SAFE_INTEGER;
+    return leftPosition - rightPosition || left.name.localeCompare(right.name, "zh-CN");
+  });
+}
+
+function clearProjectDragState() {
+  draggedProjectId = null;
+  $$(".project-item").forEach((item) => item.classList.remove("dragging", "drag-before", "drag-after"));
 }
 
 function renderProjectSelect() {
   const select = $("#taskProject");
+  const selectedProject = state.snapshot.projects.find((project) => project.id === state.projectId);
+  const selectedProjectInput = $("#selectedTaskProject");
   const current = select.value;
   select.innerHTML = state.snapshot.projects.map((project) => `<option value="${project.id}">${escapeHtml(project.name)}</option>`).join("");
+  if (selectedProject) {
+    select.value = String(selectedProject.id);
+    selectedProjectInput.value = selectedProject.name;
+    selectedProjectInput.classList.remove("hidden");
+    select.classList.add("hidden");
+    return;
+  }
   if (current && [...select.options].some((option) => option.value === current)) select.value = current;
-  else if (state.projectId) select.value = String(state.projectId);
+  selectedProjectInput.classList.add("hidden");
+  select.classList.remove("hidden");
 }
 
 function renderBoard() {
@@ -129,6 +169,8 @@ function renderBoard() {
       item.board_status,
       item.priority,
       item.module_key,
+      item.mode,
+      item.executor,
       item.updated_at,
       item.project_name,
       item.title,
@@ -167,8 +209,11 @@ function taskCard(item, index) {
   const live = item.status === "running" ? '<span class="live-dot"></span>' : "";
   const description = item.error || item.description || item.result_summary || "等待 Agent 处理";
   const sessionId = item.session_id || "待分配";
+  const reportRefresh = item.status === "review" && item.executor !== "rclaude" && item.session_id
+    ? `<button type="button" class="card-refresh" data-report-refresh="${item.id}" aria-label="刷新 Agent 报告" title="刷新 Agent 报告">↻</button>`
+    : "";
   return `<article class="task-card" data-item="${item.id}" style="--order:${index || 0}">
-    <div class="task-meta"><span class="source-pill ${sourceClass}">${source}</span><i class="priority-mark ${item.priority >= 80 ? "high" : ""}"></i></div>
+    <div class="task-meta"><span class="source-pill ${sourceClass}">${source}</span><span class="source-pill local">${escapeHtml(item.mode_label || item.mode)}</span><span class="source-pill local">${escapeHtml(item.executor_label || item.executor || "Pi")}</span><i class="priority-mark ${item.priority >= 80 ? "high" : ""}"></i>${reportRefresh}</div>
     <h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(description)}</p>
     <div class="card-session"><span>session</span><code title="${escapeHtml(sessionId)}">${escapeHtml(sessionId)}</code></div>
     <footer class="card-foot">${live}<b>${escapeHtml(item.project_name)}</b><time>${relativeTime(item.updated_at)}</time></footer>
@@ -189,11 +234,16 @@ async function openItem(itemId, quiet = false) {
     const detailSignature = JSON.stringify([
       item.id,
       item.status,
+      item.mode,
+      item.executor,
       item.module_key,
+      item.work_package_path,
       item.session_id,
       item.updated_at,
       item.error,
       item.result_summary,
+      item.acceptance_matrix,
+      item.knowledge_recall,
       item.blocker?.id,
       item.review?.id,
       item.events?.[0]?.id,
@@ -219,16 +269,35 @@ function detailHtml(item) {
   const visibleEvents = events.slice(0, 8);
   const olderEvents = events.slice(8);
   return `<header class="detail-head">
-    <div class="detail-head-copy"><small>${source} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)} · 更新于 ${relativeTime(item.updated_at)}</p></div>
+    <div class="detail-head-copy"><small>${source} · ${escapeHtml(item.mode_label || item.mode)} · ${escapeHtml(item.executor_label || item.executor || "Pi")} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)} · 更新于 ${relativeTime(item.updated_at)}</p></div>
     <button class="icon-button" data-sheet-close>×</button>
   </header>
   ${actionHtml(item)}
   ${item.result_summary ? `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${escapeHtml(item.result_summary)}</div></section>` : ""}
   ${item.fuyun_change_summary ? `<section class="detail-section"><h3>浮云平台变更</h3><div class="summary-box">${escapeHtml(item.fuyun_change_summary)}</div></section>` : ""}
   <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
+  ${item.supplemental_description ? `<section class="detail-section"><h3>用户补充说明</h3><div class="detail-description">${escapeHtml(item.supplemental_description)}</div></section>` : ""}
+  ${item.work_package_path ? `<section class="detail-section"><h3>工作包</h3><div class="detail-description">${escapeHtml(item.work_package_path)}</div></section>` : ""}
+  ${acceptanceMatrixHtml(item.acceptance_matrix)}
+  ${knowledgeRecallHtml(item.knowledge_recall)}
   <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>
   ${sessionHtml(item)}
   ${moduleHtml(item)}`;
+}
+
+function acceptanceMatrixHtml(matrix) {
+  if (!Array.isArray(matrix) || !matrix.length) return "";
+  const rows = matrix.map((row) => `<tr><td>${escapeHtml(row.layer || row.id)}</td><td>${row.required ? "必检" : "确认适用"}</td><td>${escapeHtml(row.requirement || "")}</td><td>${escapeHtml(row.verification || "")}</td><td>${escapeHtml(row.status || "pending")}</td></tr>`).join("");
+  return `<section class="detail-section"><h3>跨层验收矩阵</h3><div class="matrix-scroll"><table class="acceptance-matrix"><thead><tr><th>层</th><th>范围</th><th>验收要求</th><th>验证方式</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+function knowledgeRecallHtml(record) {
+  if (!record) return "";
+  const sources = record.recalled?.sources || [];
+  const result = record.result;
+  const sourceHtml = sources.length ? `<ul>${sources.map((source) => `<li><code>${escapeHtml(source.id)}</code> ${escapeHtml(source.path)} <small>匹配：${escapeHtml((source.matched_terms || []).join("、"))}</small></li>`).join("")}</ul>` : "<p>本任务未召回匹配资料。</p>";
+  const resultHtml = result ? `<p>命中反馈：${escapeHtml(result.status)}；命中 ${escapeHtml((result.hit_ids || []).join("、") || "无")}；未命中 ${escapeHtml((result.miss_ids || []).join("、") || "无")}</p>` : "<p>尚未收到完成报告中的命中反馈。</p>";
+  return `<section class="detail-section"><h3>知识召回</h3><div class="summary-box">${sourceHtml}${resultHtml}</div></section>`;
 }
 
 function moduleHtml(item) {
@@ -239,11 +308,15 @@ function moduleHtml(item) {
 
 function sessionHtml(item) {
   const sessionId = item.session_id;
-  const command = sessionId ? `pi --session ${sessionId}` : "任务开始后自动分配";
+  const isRClaude = item.executor === "rclaude";
+  const command = sessionId ? (isRClaude ? `rclaude --workbench (${sessionId})` : `pi --session ${sessionId}`) : "任务开始后自动分配";
+  if (isRClaude) return `<section class="session-panel"><div><span>RCLAUDE RUN</span><code title="${escapeHtml(command)}">${escapeHtml(sessionId || "待分配")}</code><small>远端只读排查不支持会话续接或工作台交互。</small></div></section>`;
   const actions = item.status === "running"
-    ? `<div class="session-actions"><button class="runtime-button" data-pi-action="reload" data-id="${item.id}">重新加载配置</button><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button></div>`
+    ? `<div class="session-actions"><button class="runtime-button" data-pi-action="reload" data-id="${item.id}">重新加载配置</button><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div>`
     : item.status === "blocked"
-      ? `<div class="session-actions"><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button></div>`
+    ? `<div class="session-actions"><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div>`
+    : ["review", "failed"].includes(item.status)
+      ? `<div class="session-actions"><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div>`
       : "";
   return `<section class="session-panel"><div><span>SESSION ID</span><code title="${escapeHtml(command)}">${escapeHtml(sessionId || "待分配")}</code>${sessionId ? `<small>终端查看：${escapeHtml(command)}</small>` : ""}</div>${actions}</section>`;
 }
@@ -275,22 +348,29 @@ function renderDescription(item) {
 }
 
 function actionHtml(item) {
+  if (item.status === "running") {
+    if (item.executor === "rclaude") return `<section class="action-panel"><h3>远端排查执行中</h3><p>rClaude 本轮按单次只读任务执行；完成后会直接归档。</p></section>`;
+    return `<section class="action-panel"><h3>补充任务信息</h3><p>补充内容会发送给当前 Pi 会话，不会重启任务或改变任务状态。</p><textarea id="workItemSupplement" rows="3" placeholder="例如：还需要覆盖泰国进口场景，按钮名称以页面实际显示为准"></textarea><div class="action-row"><button class="button primary" data-supplement="${item.id}">发送给 Pi</button></div></section>`;
+  }
   if (item.status === "blocked" && item.blocker) {
     const needsValue = ["input", "editor", "select"].includes(item.blocker.method);
     const options = item.blocker.options || [];
     return `<section class="action-panel warning"><h3>${escapeHtml(item.blocker.title)}</h3><p>${escapeHtml(item.blocker.message || "Pi 正在等待你的决定。")}</p>
-      ${needsValue ? `<textarea id="blockerValue" rows="3" placeholder="${options.length ? escapeHtml(`可选：${options.join(" / ")}`) : "输入处理结果或补充信息"}"></textarea>` : ""}
+      ${needsValue ? `<textarea id="blockerValue" rows="3" maxlength="500000" placeholder="${options.length ? escapeHtml(`可选：${options.join(" / ")}`) : "输入处理结果或补充信息"}"></textarea>` : ""}
       <div class="action-row"><button class="button secondary" data-blocker="reject" data-id="${item.blocker.id}">拒绝</button><button class="button primary" data-blocker="approve" data-id="${item.blocker.id}">允许并继续</button></div></section>`;
   }
   if (["review", "sync_failed"].includes(item.status)) {
     const notes = item.review?.resolution_notes || "";
+    const failureNotice = item.error || item.gateway_failure_count
+      ? `<div class="summary-box">${item.gateway_failure_count ? `本轮检测到 ${item.gateway_failure_count} 次网关连接失败。` : "连接/执行失败原因："}${item.error ? `<br>${escapeHtml(item.error)}` : ""}</div>`
+      : "";
     if (item.status === "sync_failed") {
       return `<section class="action-panel"><h3>Redmine 同步失败</h3><p>${escapeHtml(item.error || "修改已复核通过，请重试 Redmine 同步。")}</p>
         <textarea id="resolutionNotes" rows="4" placeholder="问题修复说明">${escapeHtml(notes)}</textarea>
         ${item.external_id ? '<input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="实际工时（可选，不填则不登记）">' : ""}
         <div class="action-row"><button class="button secondary" data-review="approve" data-skip-redmine="true" data-id="${item.id}">完成任务，保留 Redmine 状态</button><button class="button primary" data-redmine-retry="${item.id}">重试同步</button></div></section>`;
     }
-    return `<section class="action-panel review-panel"><h3>等待你的复核</h3><p>根据实际验证结果选择下一步。验证不通过时，补充信息会发送给同一个 Pi 会话继续修改。</p>
+    return `<section class="action-panel review-panel"><h3>等待你的复核</h3>${failureNotice}<p>根据实际验证结果选择下一步。验证不通过时，补充信息会发送给同一个 Pi 会话继续修改。</p>
       <div class="review-choice reject-choice">
         <div class="review-choice-head"><strong>验证不通过</strong><span>填写实际现象、期望结果、复现步骤或需要补充的内容。</span></div>
         <textarea id="reviewFeedback" rows="3" placeholder="例如：空值保存后仍提示必填；请检查草单生成场景并补充验证。"></textarea>
@@ -303,12 +383,13 @@ function actionHtml(item) {
         <div class="review-choice-head"><strong>验证通过</strong><span>可选补充一句 Redmine 说明；留空自动使用简短完成说明。</span></div>
         <textarea id="resolutionNotes" rows="2" placeholder="补充到 Redmine 的说明（可选）">${escapeHtml(notes)}</textarea>
         ${item.external_id ? '<label class="redmine-sync-option"><input id="resolveRedmine" type="checkbox" checked><span><strong>同步 Redmine 为已解决</strong></span></label><input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="工时（可选）">' : ""}
+        <label class="redmine-sync-option"><input id="commitAndPush" type="checkbox"><span><strong>提交并推送代码</strong><small>${item.external_id ? `提交信息包含 #${item.external_id}` : "提交信息使用任务标题"}</small></span></label>
         <div class="action-row"><button class="button primary" data-review="approve" data-id="${item.id}" data-redmine="${item.external_id || ""}">通过并完成</button></div>
       </div>
     </section>`;
   }
   if (item.status === "failed") {
-    return `<section class="action-panel warning"><h3>执行失败</h3><p>${escapeHtml(item.error || "Pi 未能完成任务")}</p><div class="action-row"><button class="button primary" data-retry="${item.id}">重新执行</button></div></section>`;
+    return `<section class="action-panel warning"><h3>执行失败</h3><p>${escapeHtml(item.error || "Pi 未能完成任务")}</p><div class="action-row"><button class="button primary" data-retry="${item.id}">重新执行</button><button class="button secondary" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div></section>`;
   }
   return "";
 }
@@ -332,12 +413,48 @@ function openDialog(id) {
     return;
   }
   const dialog = $("#" + id);
+  if (id === "projectDialog") updateProjectFormMode();
+  if (id === "taskDialog") {
+    const mode = $("#taskMode");
+    if (mode) mode.dataset.touched = "";
+    updateTaskModeDefault();
+    updateTaskExecutor();
+  }
   clearFormError(dialog.querySelector("form"));
   dialog.showModal();
 }
 
 function formJson(form) {
   return Object.fromEntries(new FormData(form).entries());
+}
+
+function updateProjectFormMode() {
+  const fromTemplate = $("#createFromTemplate").checked;
+  const repoPath = $('#projectForm [name="repo_path"]');
+  const directoryName = $('#projectForm [name="directory_name"]');
+  $("#directoryNameField").classList.toggle("hidden", !fromTemplate);
+  $("#projectTypeField").classList.toggle("hidden", !fromTemplate);
+  $("#projectPathField").classList.toggle("hidden", fromTemplate);
+  directoryName.disabled = !fromTemplate;
+  directoryName.required = fromTemplate;
+  repoPath.disabled = fromTemplate;
+  repoPath.required = !fromTemplate;
+}
+
+function updateTaskModeDefault() {
+  const issue = $('#taskForm [name="redmine_issue_id"]');
+  const mode = $("#taskMode");
+  if (!issue || !mode || mode.dataset.touched) return;
+  mode.value = issue.value ? "delivery" : "investigate";
+}
+
+function updateTaskExecutor() {
+  const mode = $("#taskMode");
+  const executor = $("#taskExecutor");
+  if (!mode || !executor) return;
+  const rclaude = executor.querySelector('option[value="rclaude"]');
+  rclaude.disabled = mode.value !== "investigate";
+  if (rclaude.disabled && executor.value === "rclaude") executor.value = "pi";
 }
 
 async function submitProject(event) {
@@ -347,14 +464,22 @@ async function submitProject(event) {
   const submitButton = form.querySelector('button[type="submit"], button:not([type])');
   const originalLabel = submitButton.textContent;
   const data = formJson(form);
+  const fromTemplate = data.create_from_template === "on";
+  delete data.create_from_template;
+  if (fromTemplate) delete data.repo_path;
+  else {
+    delete data.directory_name;
+    delete data.project_type;
+  }
   clearFormError(form);
   submitButton.disabled = true;
   submitButton.textContent = "创建中…";
   try {
-    await request("/api/workbench/projects", { method: "POST", body: JSON.stringify(data) });
+    await request(fromTemplate ? "/api/workbench/projects/template" : "/api/workbench/projects", { method: "POST", body: JSON.stringify(data) });
     form.reset();
+    updateProjectFormMode();
     dialog.close();
-    showToast("项目已创建");
+    showToast(fromTemplate ? "项目已创建并登记" : "项目已添加");
     await refresh();
   } catch (error) {
     showFormError(form, error.message);
@@ -381,8 +506,10 @@ async function submitTask(event) {
   try {
     await request("/api/workbench/items", { method: "POST", body: JSON.stringify(data) });
     form.reset();
+    $("#taskMode").dataset.touched = "";
+    updateTaskExecutor();
     dialog.close();
-    showToast("任务已加入队列，Pi 将自动领取");
+    showToast(data.executor === "rclaude" ? "任务已加入队列，rClaude 将执行远端排查" : "任务已加入队列，Pi 将自动领取");
     await refresh();
   } catch (error) {
     showFormError(form, error.message);
@@ -407,7 +534,15 @@ function clearFormError(form) {
 }
 
 async function handleAction(target) {
-  if (target.dataset.module) {
+  if (target.dataset.supplement) {
+    const message = $("#workItemSupplement")?.value.trim();
+    if (!message) throw new Error("请先填写补充信息");
+    await request(`/api/workbench/items/${target.dataset.supplement}/supplement`, { method: "POST", body: JSON.stringify({ message }) });
+    showToast("补充信息已发送给 Pi");
+    closeSheet();
+    await refresh();
+    return;
+  } else if (target.dataset.module) {
     const moduleKey = $("#moduleKey")?.value.trim() || null;
     await request(`/api/workbench/items/${target.dataset.id}/module`, { method: "PATCH", body: JSON.stringify({ module_key: moduleKey }) });
     showToast(moduleKey ? "模块锁已更新" : "已恢复项目级独占");
@@ -415,7 +550,7 @@ async function handleAction(target) {
     return;
   } else if (target.dataset.piAction) {
     await request(`/api/workbench/items/${target.dataset.id}/pi/${target.dataset.piAction}`, { method: "POST", body: "{}" });
-    showToast(target.dataset.piAction === "reload" ? "已请求 Pi 重新加载配置" : "Pi 已安全重启并继续原会话");
+    showToast(target.dataset.piAction === "reload" ? "已请求 Pi 重新加载配置" : target.dataset.piAction === "new-session" ? "任务已切换到新 session 并重新排队" : "Pi 已安全重启并继续原会话");
     await refresh();
     return;
   } else if (target.dataset.blocker) {
@@ -424,9 +559,10 @@ async function handleAction(target) {
     showToast("处理结果已发送给 Pi");
   } else if (target.dataset.review === "approve") {
     const resolveRedmine = target.dataset.skipRedmine !== "true" && ($("#resolveRedmine")?.checked ?? true);
+    const commitAndPush = $("#commitAndPush")?.checked ?? false;
     const hours = $("#resolutionHours")?.value;
-    await request(`/api/workbench/items/${target.dataset.id}/review/approve`, { method: "POST", body: JSON.stringify({ resolution_notes: $("#resolutionNotes")?.value || "", hours: resolveRedmine && hours ? Number(hours) : null, resolve_redmine: resolveRedmine }) });
-    showToast(resolveRedmine ? "复核已通过，任务完成" : "任务已完成，Redmine 保持原状态");
+    await request(`/api/workbench/items/${target.dataset.id}/review/approve`, { method: "POST", body: JSON.stringify({ resolution_notes: $("#resolutionNotes")?.value || "", hours: resolveRedmine && hours ? Number(hours) : null, resolve_redmine: resolveRedmine, commit_and_push: commitAndPush }) });
+    showToast(commitAndPush ? "代码已提交并推送，任务完成" : (resolveRedmine ? "复核已通过，任务完成" : "任务已完成，Redmine 保持原状态"));
   } else if (target.dataset.redmineRetry) {
     await request(`/api/workbench/items/${target.dataset.redmineRetry}/redmine/retry`, { method: "POST", body: "{}" });
     showToast("Redmine 已同步，任务完成");
@@ -470,6 +606,21 @@ document.addEventListener("click", async (event) => {
     if (image) URL.revokeObjectURL(image.url);
     return renderReviewImages();
   }
+  const reportRefresh = event.target.closest("[data-report-refresh]");
+  if (reportRefresh) {
+    const itemId = reportRefresh.dataset.reportRefresh;
+    reportRefresh.disabled = true;
+    try {
+      const result = await request(`/api/workbench/items/${itemId}/review/refresh`, { method: "POST", body: "{}" });
+      showToast(result.updated ? "已加载最新 Agent 报告" : "Agent 报告已是最新");
+      await refresh();
+      await openItem(itemId);
+    } catch (error) {
+      showToast(error.message, true);
+      reportRefresh.disabled = false;
+    }
+    return;
+  }
   const card = event.target.closest("[data-item]");
   if (card) return openItem(card.dataset.item);
   const columnToggle = event.target.closest("[data-column-toggle]");
@@ -495,15 +646,53 @@ document.addEventListener("click", async (event) => {
     renderBoard();
     return;
   }
-  const action = event.target.closest("[data-module], [data-pi-action], [data-blocker], [data-review], [data-redmine-retry], [data-retry]");
+  const action = event.target.closest("[data-module], [data-pi-action], [data-supplement], [data-blocker], [data-review], [data-redmine-retry], [data-retry]");
   if (action) {
     if (action.dataset.piAction === "restart" && !window.confirm("将中止当前操作并复用原 session_id 重启 Pi，确认继续？")) return;
+    if (action.dataset.piAction === "new-session" && !window.confirm("将结束当前会话并生成全新 session，从当前工作区重新开始，确认继续？")) return;
     action.disabled = true;
     try { await handleAction(action); } catch (error) { showToast(error.message, true); action.disabled = false; }
   }
 });
 
+document.addEventListener("dragstart", (event) => {
+  const project = event.target.closest('.project-item[draggable="true"]');
+  if (!project) return;
+  draggedProjectId = Number(project.dataset.project);
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("text/plain", String(draggedProjectId));
+  project.classList.add("dragging");
+});
+
+document.addEventListener("dragover", (event) => {
+  const project = event.target.closest('.project-item[draggable="true"]');
+  if (!project || !draggedProjectId || Number(project.dataset.project) === draggedProjectId) return;
+  event.preventDefault();
+  const before = event.clientY < project.getBoundingClientRect().top + project.offsetHeight / 2;
+  $$(".project-item").forEach((item) => item.classList.remove("drag-before", "drag-after"));
+  project.classList.add(before ? "drag-before" : "drag-after");
+});
+
+document.addEventListener("drop", (event) => {
+  const target = event.target.closest('.project-item[draggable="true"]');
+  if (!target || !draggedProjectId || Number(target.dataset.project) === draggedProjectId) return;
+  event.preventDefault();
+  const orderedIds = orderedProjects().map((project) => project.id);
+  const sourceIndex = orderedIds.indexOf(draggedProjectId);
+  orderedIds.splice(sourceIndex, 1);
+  let targetIndex = orderedIds.indexOf(Number(target.dataset.project));
+  if (event.clientY > target.getBoundingClientRect().top + target.offsetHeight / 2) targetIndex += 1;
+  orderedIds.splice(targetIndex, 0, draggedProjectId);
+  localStorage.setItem(projectOrderStorageKey, JSON.stringify(orderedIds));
+  clearProjectDragState();
+  renderProjects();
+  showToast("项目排序已保存");
+});
+
+document.addEventListener("dragend", clearProjectDragState);
+
 document.addEventListener("change", (event) => {
+  if (event.target.id === "createFromTemplate") updateProjectFormMode();
   if (event.target.id === "reviewImageInput") addReviewImages(event.target.files || []);
   if (event.target.id === "resolveRedmine") {
     const hours = $("#resolutionHours");
@@ -512,6 +701,18 @@ document.addEventListener("change", (event) => {
       if (!event.target.checked) hours.value = "";
     }
   }
+  if (event.target.id === "taskMode") {
+    event.target.dataset.touched = "true";
+    updateTaskExecutor();
+  }
+  if (event.target.matches('#taskForm [name="redmine_issue_id"]')) {
+    updateTaskModeDefault();
+    updateTaskExecutor();
+  }
+});
+
+document.addEventListener("input", (event) => {
+  if (event.target.matches('#taskForm [name="redmine_issue_id"]')) updateTaskModeDefault();
 });
 
 document.addEventListener("paste", (event) => {

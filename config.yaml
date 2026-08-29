@@ -4,7 +4,7 @@ app:
   timezone: Asia/Shanghai
   database_url: sqlite:///./database/sqlite.db
 wechat:
-  enabled: true
+  enabled: false
   whitelist:
   - Lanlanlan_i99
   allow_file_helper: true
@@ -23,8 +23,9 @@ screenshot:
 agent:
   codex:
     display_name: Codex Desktop
-    process_name: Codex
-    window_app_name: Codex
+    process_name: ChatGPT
+    window_app_name: ChatGPT
+    window_bundle_id: com.openai.codex
     log_path: ./logs/codex.log
   claude:
     display_name: Claude Code
@@ -58,11 +59,15 @@ security:
 workbench:
   enabled: true
   pi_bin: pi
+  rclaude_bin: /Users/gali/.local/bin/rclaude
   poll_seconds: 2
-  redmine_mcp_command: ""
+  redmine_mcp_command: /Users/gali/Documents/Codex/2026-07-17/code/outputs/redmine-mcp/run-redmine-mcp.zsh
   codex_escalation_enabled: true
-  codex_escalation_rejection_threshold: 3
+  review_escalation_executor: rclaude
+  codex_escalation_rejection_threshold: 1
   codex_bin: codex
   codex_node_bin: null
-  codex_escalation_timeout_seconds: 300
+  codex_escalation_timeout_seconds: 900
   review_image_retention_days: 30
+  work_package_archive_days: 7
+  knowledge_base_path: /Users/gali/GALIXXX

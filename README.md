@@ -6,19 +6,44 @@
 
 ## Workbench：任务派发与人工复核
 
-浏览器打开 `http://127.0.0.1:18081/workbench`，可以按项目管理 Pi 开发任务：
+浏览器打开 `http://127.0.0.1:18081/workbench`，可以按项目管理 Pi 开发任务，并将探索排查任务派发给远端 rClaude：
 
 - 添加本地任务或 Redmine 工单编号
-- Pi 自动领取队列，同一项目串行执行
-- 同一任务第 3 次人工复核驳回后，由 Codex 进行一次只读诊断并将结论交给 Pi；Pi 原有 reviewer 流程不变
+- 本地任务可选三种执行方式：探索排查（只读、直接归档）、普通变更（Git 基线+人工复核）、正式交付（完整工作包）；Redmine 默认正式交付
+- Pi 自动领取队列，同一项目串行执行；rClaude 仅支持单次远端只读排查，完成后直接归档
+- 同一任务首次人工复核驳回后，Pi 立即继续修复，并行启动一次只读诊断；诊断结论会补发给运行中的 Pi，或在下次驳回后交给 Pi；Pi 原有 reviewer 流程不变
 - 实时查看任务状态和工具活动
 - 权限或信息不足时暂停并等待处理
 - 查看完成摘要、嵌套源码仓库的 Git 基线/Diff、当前工作包的改动文件名和执行记录
+- 任务启动前生成跨层验收矩阵，并在任务详情中查看矩阵状态
+- 仅从知识库 `wiki/` 召回已编译内容，并记录来源与完成报告中的命中反馈
 - 复核驳回后携带反馈继续同一任务
-- 复核通过后可选择将 Redmine 工单更新为已解决并登记工时，或仅完成工作台任务并保留工单状态
+- 复核通过后可选择提交并推送代码、将 Redmine 工单更新为已解决并登记工时，或仅完成工作台任务
 
-首版不会自动提交、推送、合并或部署代码。
+自动 Git 提交默认关闭；勾选后仅在任务启动前仓库干净且同项目无其他活跃任务时执行。工作台不会自动合并或部署代码。
 工作台页面和 API 首版仅允许本机访问；跨设备访问需要后续增加令牌认证。
+
+工作台启动 Pi 时会传入任务模式和工作包路径。Pi 只负责凭证、危险命令和 Fuyun 写入安全；队列、Git 基线、人工阻塞、人工复核及 Redmine 收尾以工作台为唯一事实源。探索任务若首次尝试写文件或写 Fuyun，工作台会要求升级为普通变更后再继续。
+
+### 工作台 ↔ Pi 接口契约
+
+契约分布在两个代码库：仓库内 `extensions/workbench-gate.ts` + `extensions/workbench-gate-policy.mjs`（工作台派驻会话的门禁）与 Pi 全局 `~/.pi/agent/extensions/gali-workflow.ts`（执行安全门禁）。**下列环境变量名、entry 类型、通知文本和文件名在双端硬编码，修改任一侧必须同步另一侧。**
+
+启动方式：`pi rpc --session-id <id> --extension extensions/workbench-gate.ts --approve`，工作目录为项目根，并注入以下环境变量（设置方均为 `services/pi_workbench_service.py`）：
+
+| 变量 | 值 | 消费方与用途 |
+|---|---|---|
+| `GALI_WORKBENCH` | `1` | gali-workflow 以此让位生命周期职责：不建 taskScope、不拦 scope 漂移、Fuyun pending 收尾降为警告、reviewer 范围记为 `WB-<任务ID>` |
+| `GALI_WORK_ITEM_ID` | 任务 ID | 系统提示与 reviewer 范围标识 |
+| `GALI_WORK_MODE` | `investigate` / `change` / `delivery` | workbench-gate 的初始模式；gali-workflow 兜底读取（会话 entry 优先） |
+| `GALI_PROJECT_ROOT` | 项目根路径 | 工作包合法性校验：必须位于 `<root>/work/` 之下 |
+| `GALI_WORK_PACKAGE` | 已分配工作包路径 | 仅 change/delivery 设置；Fuyun 证据落点 |
+| `GALI_WORK_PACKAGE_CANDIDATE` | 预留工作包路径 | 探索任务升级后工作台建目录，该路径即时生效，无需重启会话 |
+| `GALI_REVIEW_OWNER` | `workbench` | 预留，当前无消费方 |
+
+探索→变更升级握手：探索会话首次触发修改类操作时，workbench-gate 弹确认；用户同意后写入会话 entry `gali-workbench-mode/v1`（`{mode, changedAt}`，gali-workflow 优先于环境变量读取），发通知 `[workbench-mode] change`，并阻断当次操作提示重试。工作台监听到该通知即持久化 `item.mode=change`、创建工作包、补记 Git 复核基线。
+
+工作包约定：路径为 `<项目根>/work/RM-<工单号>-<标题>`（正式交付且有工单号）或 `WB-<任务ID>-<标题>`；探索任务不建包。包内 `evidence/` 是 Fuyun 快照、回滚参考与审计文件的固定落点。正式交付任务调用 reviewer 前须备齐三件套 `开发切片.md`、`验证记录.md`、`复核记录.md`；发生过 Fuyun 写入时，工作包文本还须包含审计标记 `FUYUN_TARGET` / `FUYUN_SNAPSHOT` / `FUYUN_ROLLBACK` / `FUYUN_VERIFY_TARGET`。
 
 工作台配置位于 `config.yaml`：
 
@@ -26,16 +51,63 @@
 workbench:
   enabled: true
   pi_bin: pi
+  rclaude_bin: /path/to/rclaude
+  review_escalation_executor: codex # codex / rclaude
   poll_seconds: 2
   redmine_mcp_command: /path/to/run-redmine-mcp.zsh
   codex_escalation_enabled: true
-  codex_escalation_rejection_threshold: 3
+  codex_escalation_rejection_threshold: 1
   codex_bin: /path/to/codex
   codex_node_bin: /path/to/node/bin
-  codex_escalation_timeout_seconds: 300
+  codex_escalation_timeout_seconds: 900
 ```
 
+### rClaude 只读排查
+
+创建任务时选择“探索排查”和“rClaude（远端只读排查）”。工作台通过 `rclaude --workbench` 把任务文本送到 launchpad 的 Claude Code，记录完成报告后直接归档。
+
+该执行器没有 Pi RPC 事件、补充信息、会话续接或写入门禁；只读要求由任务提示约定，不是远端强制拦截。普通变更和正式交付继续使用 Pi。
+
+首次人工复核驳回后的并行只读诊断执行器由 `workbench.review_escalation_executor` 全局决定。`codex` 使用 CLI 的只读沙箱；`rclaude` 使用远端单次诊断，只有提示词只读约束。诊断不会阻塞 Pi 修复：Pi 仍在运行时直接接收诊断对碰请求；Pi 已待复核时诊断结论留作下一次驳回的备用上下文。
+
 Redmine 凭证由 MCP 服务管理，不保存在工作台数据库中。
+
+浮云任务需要改后业务验证时，可在项目 `_local/凭证.md` 中同时配置默认账号和业务账号：
+
+```text
+实例地址: http://example.internal
+账号: <管理账号>
+密码: <管理密码>
+业务账号: <业务账号>
+业务密码: <业务密码>
+```
+
+管理读写继续使用默认账号；Pi 仅在改后业务验证时选择业务账号。凭证只由 `fuyun_*` 工具内部消费，不进入模型上下文。
+
+### Fuyun 批量写入
+
+Pi 扩展提供 `fuyun_batch_apply`。将 manifest 和各项 `payload_path` 放在当前任务工作包的 `evidence/` 目录后调用：写入项的写前快照最多并发 3～5 个，实际写入与回读仍逐对象串行；每个通过回读的项会写入同名 `.state.json`，失败或 pending 后再次调用会从未完成项继续。
+
+manifest 最小格式：
+
+```json
+{
+  "version": 1,
+  "base_url": "http://example.internal",
+  "items": [
+    {
+      "kind": "write",
+      "target": "view:123",
+      "snapshot_endpoint": "/api/eform/manage/actAppView/list?id=123",
+      "write_endpoint": "/api/eform/manage/actAppView/edit",
+      "payload_path": "work/RM-219501-示例/evidence/view-123-payload.json",
+      "verify_assertions": {"result.id": "123", "result.viewCode": "example"}
+    }
+  ]
+}
+```
+
+`kind=create` 可用于受控创建端点，需额外提供 `target_type`、`create_endpoint` 和含 `{id}` 的 `readback_endpoint`。批量工具不会并行写入，也不会跳过写后回读。
 
 首次安装或升级依赖执行 `scripts/bootstrap.sh`；日常 launchd 启动只加载已固定的 `.venv`，不会联网安装依赖。
 

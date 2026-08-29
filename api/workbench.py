@@ -6,12 +6,13 @@ from sqlalchemy.orm import Session
 
 from database.session import get_db
 from models.workbench import WorkItem
-from schemas import BlockerResponse, ProjectCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate
-from services.pi_workbench_service import capture_knowledge, reload_pi_resources, respond_to_blocker, restart_pi_runtime, retry_failed_item, schedule_codex_escalation
+from schemas import BlockerResponse, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
+from services.pi_workbench_service import capture_knowledge, refresh_review_report, reload_pi_resources, respond_to_blocker, restart_pi_in_new_session, restart_pi_runtime, retry_failed_item, schedule_codex_escalation, send_work_item_supplement
 from services.redmine_service import RedmineError, fetch_attachment
 from services.workbench_service import (
     approve_review,
     create_project,
+    create_project_from_template,
     create_work_item,
     item_attachments,
     item_dict,
@@ -48,6 +49,14 @@ def workbench_snapshot(db: Session = Depends(get_db)) -> dict:
 def add_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> dict:
     try:
         return project_dict(create_project(db, payload))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/workbench/projects/template")
+def add_project_from_template(payload: ProjectTemplateCreate, db: Session = Depends(get_db)) -> dict:
+    try:
+        return project_dict(create_project_from_template(db, payload))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -147,10 +156,28 @@ def restart_work_item_pi(item_id: str) -> dict[str, bool]:
     return {"success": True}
 
 
+@router.post("/api/workbench/items/{item_id}/pi/new-session")
+def restart_work_item_in_new_session(item_id: str) -> dict[str, bool]:
+    try:
+        restart_pi_in_new_session(item_id)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True}
+
+
 @router.post("/api/workbench/blockers/{blocker_id}/respond")
 def answer_blocker(blocker_id: str, payload: BlockerResponse) -> dict[str, bool]:
     try:
         respond_to_blocker(blocker_id, payload.approved, payload.value)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True}
+
+
+@router.post("/api/workbench/items/{item_id}/supplement")
+def supplement_work_item(item_id: str, payload: WorkItemSupplement) -> dict[str, bool]:
+    try:
+        send_work_item_supplement(item_id, payload.message)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"success": True}
@@ -168,6 +195,15 @@ def reject_work_item(item_id: str, payload: ReviewReject, db: Session = Depends(
     if needs_codex:
         schedule_codex_escalation(item.id)
     return {"success": True}
+
+
+@router.post("/api/workbench/items/{item_id}/review/refresh")
+def refresh_work_item_review_report(item_id: str) -> dict[str, bool]:
+    try:
+        updated = refresh_review_report(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, "updated": updated}
 
 
 @router.post("/api/workbench/items/{item_id}/review/approve")

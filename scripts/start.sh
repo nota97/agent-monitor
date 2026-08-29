@@ -18,4 +18,14 @@ if [ ! -x .venv/bin/uvicorn ]; then
   exit 1
 fi
 
+# A manually started backend may already own the port while launchd is reloading.
+# Wait for it instead of starting uvicorn, whose lifespan would otherwise recover tasks.
+listener_pid="$(lsof -tiTCP:18081 -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
+if [ -n "$listener_pid" ]; then
+  echo "backend 已运行 pid=$listener_pid，等待其退出后接管"
+  while lsof -tiTCP:18081 -sTCP:LISTEN >/dev/null 2>&1; do
+    sleep 5
+  done
+fi
+
 exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port 18081

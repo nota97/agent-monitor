@@ -44,4 +44,6 @@ def test_send_photo_uses_curl_network_retries(tmp_path, monkeypatch):
     assert command[0] == "curl"
     assert "--retry-all-errors" in command
     assert f"photo=@{image};type=image/jpeg" in command
-    assert kwargs["timeout"] == 100
+    assert "bottest" not in " ".join(command)
+    assert "bottest/sendPhoto" in kwargs["input"]
+    assert kwargs["timeout"] == 60

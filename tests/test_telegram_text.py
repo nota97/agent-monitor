@@ -39,7 +39,9 @@ def test_send_text_uses_curl_network_retries(monkeypatch):
     assert command[0] == "curl"
     assert "--retry-all-errors" in command
     assert "text=复核详情" in command
-    assert kwargs["timeout"] == 100
+    assert "bottest" not in " ".join(command)
+    assert "bottest/sendMessage" in kwargs["input"]
+    assert kwargs["timeout"] == 60
 
 
 def test_get_updates_uses_curl_network_retries(monkeypatch):
@@ -59,4 +61,6 @@ def test_get_updates_uses_curl_network_retries(monkeypatch):
     assert updates == [{"update_id": 42}]
     assert "--retry-all-errors" in command
     assert "offset=42" in command
-    assert kwargs["timeout"] == 90
+    assert "bottest" not in " ".join(command)
+    assert "bottest/getUpdates" in kwargs["input"]
+    assert kwargs["timeout"] == 60

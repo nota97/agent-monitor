@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { commandConfirmationReason, writeConfirmationReason } from "../extensions/workbench-gate-policy.mjs";
+import { commandConfirmationReason, investigationMutationReason, writeConfirmationReason } from "../extensions/workbench-gate-policy.mjs";
 
 const cwd = "/workspace/project";
 
@@ -40,4 +40,33 @@ test("GALIXXX 写入交由全局工作流门禁处理", () => {
 
 test("其他项目外写入继续要求确认", () => {
 	assert.match(writeConfirmationReason("/Users/example/outside.txt", cwd), /修改项目目录外文件/);
+});
+
+test("探索任务只升级后才允许修改", () => {
+	assert.match(investigationMutationReason("edit"), /升级为普通变更/);
+	assert.match(investigationMutationReason("fuyun_write"), /升级为普通变更/);
+	assert.match(investigationMutationReason("fuyun_create"), /升级为普通变更/);
+	assert.match(investigationMutationReason("fuyun_batch_apply"), /升级为普通变更/);
+	assert.match(investigationMutationReason("bash", { command: "mkdir -p work/evidence" }), /升级为普通变更/);
+	assert.match(investigationMutationReason("bash", { command: "curl -X POST /api/eform/manage/actAppForm/edit" }), /升级为普通变更/);
+	assert.equal(investigationMutationReason("bash", { command: "rg -n formCode src" }), undefined);
+	assert.match(investigationMutationReason("bash", { command: "rm -rf node_modules" }), /升级为普通变更/);
+	assert.equal(investigationMutationReason("bash", { command: "grep -rn RM-217765 work" }), undefined);
+	assert.equal(investigationMutationReason("bash", { command: "cat work/RM-217765/复核记录.md" }), undefined);
+});
+
+test("探索任务 /tmp 临时产物豁免", () => {
+	assert.equal(investigationMutationReason("bash", { command: "mkdir -p /tmp/xbxu1/probe" }), undefined);
+	assert.equal(investigationMutationReason("bash", { command: "cp config.yaml /tmp/xbxu1/config-snapshot.yaml" }), undefined);
+	assert.equal(investigationMutationReason("bash", { command: "curl -s http://192.168.13.205:9090/api/list | tee /tmp/xbxu1/resp.json" }), undefined);
+	assert.equal(investigationMutationReason("bash", { command: "echo done >> /tmp/xbxu1/marker" }), undefined);
+	assert.equal(investigationMutationReason("bash", { command: 'rm -rf "$tmp/extract"' }), undefined);
+	assert.equal(investigationMutationReason("bash", { command: "cat data.bin 2>/dev/null" }), undefined);
+	assert.equal(investigationMutationReason("write", { path: "/tmp/xbxu1/notes.md" }, "/workspace/project"), undefined);
+	// 豁免不放过真实修改：目的地在项目内、混入 git 写、装依赖、项目内重定向
+	assert.match(investigationMutationReason("bash", { command: "cp /tmp/xbxu1/patch.py services/task_service.py" }), /升级为普通变更/);
+	assert.match(investigationMutationReason("bash", { command: "mkdir -p /tmp/xbxu1/x && git commit -m tmp" }), /升级为普通变更/);
+	assert.match(investigationMutationReason("bash", { command: "npm install lodash" }), /升级为普通变更/);
+	assert.match(investigationMutationReason("bash", { command: "echo hack >> settings.py" }), /升级为普通变更/);
+	assert.match(investigationMutationReason("write", { path: "notes.md" }, "/workspace/project"), /升级为普通变更/);
 });

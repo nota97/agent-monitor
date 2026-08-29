@@ -25,8 +25,22 @@ is_running() {
   [ -f "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null
 }
 
+backend_listener_pid() {
+  lsof -tiTCP:18081 -sTCP:LISTEN 2>/dev/null | head -n 1
+}
+
+telegram_process_pid() {
+  pgrep -f 'providers/telegram_provider\.py' | head -n 1 || true
+}
+
 start_backend() {
   load_env
+  local listener_pid="$(backend_listener_pid)"
+  if [ -n "$listener_pid" ]; then
+    echo "$listener_pid" > "$PID_DIR/backend.pid"
+    echo "backend 已运行 pid=$listener_pid"
+    return
+  fi
   if is_running "$PID_DIR/backend.pid"; then
     echo "backend 已运行 pid=$(cat "$PID_DIR/backend.pid")"
     return
@@ -38,6 +52,12 @@ start_backend() {
 
 start_telegram() {
   load_env
+  local process_pid="$(telegram_process_pid)"
+  if [ -n "$process_pid" ]; then
+    echo "$process_pid" > "$PID_DIR/telegram.pid"
+    echo "telegram 已运行 pid=$process_pid"
+    return
+  fi
   if is_running "$PID_DIR/telegram.pid"; then
     echo "telegram 已运行 pid=$(cat "$PID_DIR/telegram.pid")"
     return
@@ -50,9 +70,18 @@ start_telegram() {
 stop_one() {
   local name="$1"
   local pid_file="$PID_DIR/$name.pid"
-  if is_running "$pid_file"; then
-    kill "$(cat "$pid_file")"
-    echo "$name stopped pid=$(cat "$pid_file")"
+  local pid=""
+  if [ "$name" = "backend" ]; then
+    pid="$(backend_listener_pid)"
+  elif [ "$name" = "telegram" ]; then
+    pid="$(telegram_process_pid)"
+  fi
+  if [ -z "$pid" ] && is_running "$pid_file"; then
+    pid="$(cat "$pid_file")"
+  fi
+  if [ -n "$pid" ]; then
+    kill "$pid"
+    echo "$name stopped pid=$pid"
   else
     echo "$name 未运行"
   fi
@@ -62,8 +91,16 @@ stop_one() {
 status_one() {
   local name="$1"
   local pid_file="$PID_DIR/$name.pid"
-  if is_running "$pid_file"; then
-    local pid="$(cat "$pid_file")"
+  local pid=""
+  if [ "$name" = "backend" ]; then
+    pid="$(backend_listener_pid)"
+  elif [ "$name" = "telegram" ]; then
+    pid="$(telegram_process_pid)"
+  fi
+  if [ -z "$pid" ] && is_running "$pid_file"; then
+    pid="$(cat "$pid_file")"
+  fi
+  if [ -n "$pid" ]; then
     ps -p "$pid" -o pid,%cpu,%mem,rss,etime,command
   else
     echo "$name 未运行"

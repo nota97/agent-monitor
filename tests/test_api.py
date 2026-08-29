@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 os.environ["AGENT_MONITOR_TESTING"] = "1"
 
 from app import app
+from models.workbench import Project
 
 
 def test_health():
@@ -27,11 +28,19 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20260811-20" in page.text
-    assert "workbench.css?v=20260811-20" in page.text
+    assert "workbench.js?v=20260824-1" in page.text
+    assert "workbench.css?v=20260824-1" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
+    assert 'id="createFromTemplate"' in page.text
+    assert 'name="directory_name"' in page.text
+    assert 'name="project_type"' in page.text
     assert 'name="module_key"' in page.text
+    assert 'name="mode"' in page.text
+    assert 'name="executor"' in page.text
+    assert "rClaude（远端只读排查）" in page.text
+    assert "填写 Redmine 编号时作为补充说明" in page.text
+    assert "用户补充说明" in script.text
     assert "event.currentTarget.reset" not in script.text
     assert "window.prompt" not in script.text
     assert 'id="reviewFeedback"' in script.text
@@ -43,12 +52,29 @@ def test_workbench_page_and_snapshot():
     assert "可选补充一句 Redmine 说明" in script.text
     assert 'id="resolveRedmine"' in script.text
     assert "resolve_redmine: resolveRedmine" in script.text
+    assert 'id="commitAndPush"' in script.text
+    assert "commit_and_push: commitAndPush" in script.text
+    assert "workItemSupplement" in script.text
+    assert "/supplement" in script.text
     assert "完成任务，保留 Redmine 状态" in script.text
     assert 'data-pi-action="reload"' in script.text
     assert 'data-pi-action="restart"' in script.text
+    assert 'data-pi-action="new-session"' in script.text
+    assert 'data-report-refresh="${item.id}"' in script.text
+    assert "/review/refresh" in script.text
+    assert 'target.dataset.piAction === "new-session"' in script.text
     assert "data-redmine-retry" in script.text
     assert "pi --session" in script.text
     assert "function renderSelectedProject()" in script.text
+    assert "projectOrderStorageKey" in script.text
+    assert "/api/workbench/projects/template" in script.text
+    assert "function updateProjectFormMode()" in script.text
+    assert "function updateTaskModeDefault()" in script.text
+    assert "function updateTaskExecutor()" in script.text
+    assert "function formatRequestError(detail)" in script.text
+    assert 'maxlength="500000"' in script.text
+    assert 'draggable="true"' in script.text
+    assert "项目排序已保存" in script.text
     assert "function moduleHtml(item)" in script.text
     assert "data-column-toggle" in script.text
     assert "function renderDescription(item)" in script.text
@@ -65,6 +91,24 @@ def test_workbench_rejects_non_local_client():
     assert response.status_code == 403
 
 
+def test_template_project_creation_endpoint(monkeypatch):
+    calls = []
+    project = Project(id=1, name="Demo", repo_path="/tmp/Demo", color="#0a84ff", active=True)
+
+    def create_from_template(_db, payload):
+        calls.append(payload)
+        return project
+
+    monkeypatch.setattr("api.workbench.create_project_from_template", create_from_template)
+    with TestClient(app) as client:
+        response = client.post("/api/workbench/projects/template", json={"name": "中文项目", "directory_name": "demo", "project_type": "fuyun"})
+
+    assert response.status_code == 200
+    assert response.json()["repo_path"] == "/tmp/Demo"
+    assert calls[0].directory_name == "demo"
+    assert calls[0].project_type == "fuyun"
+
+
 def test_legacy_agent_task_api_is_not_exposed():
     with TestClient(app) as client:
         response = client.post("/api/tasks", json={"agent": "codex", "prompt": "test"})
@@ -75,14 +119,29 @@ def test_pi_runtime_actions(monkeypatch):
     calls = []
     monkeypatch.setattr("api.workbench.reload_pi_resources", lambda item_id: calls.append(("reload", item_id)))
     monkeypatch.setattr("api.workbench.restart_pi_runtime", lambda item_id: calls.append(("restart", item_id)))
+    monkeypatch.setattr("api.workbench.restart_pi_in_new_session", lambda item_id: calls.append(("new-session", item_id)))
 
     with TestClient(app) as client:
         reload_response = client.post("/api/workbench/items/item-1/pi/reload", json={})
         restart_response = client.post("/api/workbench/items/item-1/pi/restart", json={})
+        new_session_response = client.post("/api/workbench/items/item-1/pi/new-session", json={})
 
     assert reload_response.status_code == 200
     assert restart_response.status_code == 200
-    assert calls == [("reload", "item-1"), ("restart", "item-1")]
+    assert new_session_response.status_code == 200
+    assert calls == [("reload", "item-1"), ("restart", "item-1"), ("new-session", "item-1")]
+
+
+def test_refresh_review_report_endpoint(monkeypatch):
+    calls = []
+    monkeypatch.setattr("api.workbench.refresh_review_report", lambda item_id: calls.append(item_id) or True)
+
+    with TestClient(app) as client:
+        response = client.post("/api/workbench/items/item-1/review/refresh", json={})
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True, "updated": True}
+    assert calls == ["item-1"]
 
 
 def test_wechat_help_command():

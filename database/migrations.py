@@ -13,7 +13,29 @@ def _add_work_item_module_key(connection: Connection) -> None:
         connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN module_key VARCHAR(160)")
 
 
-MIGRATIONS = [(1, _add_work_item_module_key)]
+def _add_work_item_mode_and_package_path(connection: Connection) -> None:
+    if not _has_column(connection, "work_items", "mode"):
+        connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN mode VARCHAR(20) NOT NULL DEFAULT 'investigate'")
+    if not _has_column(connection, "work_items", "work_package_path"):
+        connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN work_package_path TEXT")
+
+
+def _add_work_item_acceptance_matrix(connection: Connection) -> None:
+    if not _has_column(connection, "work_items", "acceptance_matrix"):
+        connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN acceptance_matrix TEXT")
+
+
+def _add_work_item_executor(connection: Connection) -> None:
+    if not _has_column(connection, "work_items", "executor"):
+        connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN executor VARCHAR(20) NOT NULL DEFAULT 'pi'")
+
+
+MIGRATIONS = [
+    (1, _add_work_item_module_key),
+    (2, _add_work_item_mode_and_package_path),
+    (3, _add_work_item_acceptance_matrix),
+    (4, _add_work_item_executor),
+]
 
 
 def apply_sqlite_migrations(connection: Connection) -> None:

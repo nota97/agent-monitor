@@ -3,24 +3,44 @@ from __future__ import annotations
 import json
 import base64
 import hashlib
+import os
 import re
+import shutil
+import subprocess
+import tarfile
 from datetime import timedelta
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import case, desc
+from sqlalchemy import case, desc, or_
 from sqlalchemy.orm import Session
 
+from logger import logger
+
 from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
-from schemas import ProjectCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
+from schemas import ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
 from services.redmine_service import resolve_issue
+from services.knowledge_recall_service import recall_prompt
 from settings import BASE_DIR, get_settings
 
 
 ACTIVE_PROJECT_STATUSES = {"running", "blocked", "review", "sync_failed"}
 REVIEW_IMAGE_DIR = BASE_DIR / "data" / "review-images"
+NEW_DEV_PROJECT_COMMAND = Path("/Users/gali/bin/new-dev-project")
+NEW_DEV_PROJECT_ROOT = Path("/Users/gali/JobProjects")
 _IMAGE_DATA_URL = re.compile(r"^data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$")
+WORK_ITEM_MODES = {"investigate", "change", "delivery"}
+WORK_ITEM_MODE_LABELS = {
+    "investigate": "探索排查",
+    "change": "普通变更",
+    "delivery": "正式交付",
+}
+WORK_ITEM_EXECUTORS = {"pi", "rclaude"}
+WORK_ITEM_EXECUTOR_LABELS = {
+    "pi": "Pi",
+    "rclaude": "rClaude（远端只读排查）",
+}
 
 
 def cleanup_review_images(db: Session, current: datetime | None = None) -> int:
@@ -45,6 +65,56 @@ def cleanup_review_images(db: Session, current: datetime | None = None) -> int:
         if not any(item_dir.iterdir()):
             item_dir.rmdir()
     return deleted
+
+
+def archive_stale_work_packages(db: Session, current: datetime | None = None) -> int:
+    # 完成超期任务的工作包只压 evidence/(体积大头),三件套等 md 保持原样可读
+    archive_days = getattr(get_settings().workbench, "work_package_archive_days", 7)
+    cutoff = (current or datetime.now().astimezone()) - timedelta(days=archive_days)
+    archived = 0
+    stale_paths = {
+        row[0]
+        for row in db.query(WorkItem.work_package_path)
+        .filter(
+            WorkItem.work_package_path.isnot(None),
+            WorkItem.status.in_(("done", "archived")),
+            WorkItem.completed_at < cutoff,
+        )
+        .distinct()
+    }
+    for path_str in stale_paths:
+        # 同一工单重开会复用工作包:仍有未终态或完成未满期的任务时不动
+        active_sibling = (
+            db.query(WorkItem.id)
+            .filter(
+                WorkItem.work_package_path == path_str,
+                or_(
+                    WorkItem.status.notin_(("done", "archived")),
+                    WorkItem.completed_at.is_(None),
+                    WorkItem.completed_at >= cutoff,
+                ),
+            )
+            .first()
+        )
+        if active_sibling is not None:
+            continue
+        evidence_dir = Path(path_str) / "evidence"
+        target = Path(path_str) / "evidence.tar.gz"
+        if not evidence_dir.is_dir() or target.exists():
+            continue
+        try:
+            with tarfile.open(target, "x:gz") as tar:
+                tar.add(evidence_dir, arcname="evidence")
+            with tarfile.open(target, "r:gz") as tar:
+                if not tar.getnames():
+                    raise RuntimeError("归档内容为空")
+        except Exception:
+            logger.exception("工作包证据归档失败: {}", path_str)
+            target.unlink(missing_ok=True)
+            continue
+        shutil.rmtree(evidence_dir, ignore_errors=True)
+        archived += 1
+    return archived
 
 
 def save_review_images(db: Session, review: Review, item_id: str, images: list[ReviewImage]) -> list[Path]:
@@ -88,6 +158,226 @@ def normalize_module_key(value: str | None) -> str | None:
     return normalized.casefold() or None
 
 
+def work_item_mode(item: WorkItem) -> str:
+    if item.mode in WORK_ITEM_MODES:
+        return item.mode
+    return "delivery" if item.external_id else "investigate"
+
+
+def work_item_executor(item: WorkItem) -> str:
+    return item.executor if item.executor in WORK_ITEM_EXECUTORS else "pi"
+
+
+def _safe_work_package_segment(value: str) -> str:
+    normalized = re.sub(r"[\\/:*?\"<>|]+", "-", " ".join(value.split())).strip(". -")
+    return normalized[:48] or "task"
+
+
+def work_package_path(item: WorkItem, project: Project) -> Path | None:
+    if not item.work_package_path:
+        return None
+    root = Path(project.repo_path).resolve()
+    package = Path(item.work_package_path).resolve()
+    work_root = root / "work"
+    if not package.is_relative_to(work_root):
+        raise ValueError("任务工作包不在项目 work/ 目录内")
+    return package
+
+
+def proposed_work_package_path(item: WorkItem, project: Project) -> Path:
+    package = work_package_path(item, project)
+    if package is not None:
+        return package
+    mode = work_item_mode(item)
+    prefix = f"RM-{item.external_id}" if mode == "delivery" and item.external_id else f"WB-{item.id}"
+    return Path(project.repo_path).resolve() / "work" / f"{prefix}-{_safe_work_package_segment(item.title)}"
+
+
+def ensure_work_package(db: Session, item: WorkItem, project: Project) -> Path | None:
+    mode = work_item_mode(item)
+    if mode == "investigate":
+        return None
+
+    package = work_package_path(item, project)
+    if package is None:
+        package = proposed_work_package_path(item, project)
+        item.work_package_path = str(package)
+        add_event(db, item.id, "work_package_created", "工作台已创建任务工作包", {"path": str(package)})
+
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "evidence").mkdir(exist_ok=True)
+    if mode == "delivery":
+        templates = {
+            "开发切片.md": f"# 开发切片\n\n- 工作台任务：{item.id}\n- 来源：{'Redmine #' + str(item.external_id) if item.external_id else '本地正式交付'}\n- 待 Pi 补充需求点、改动点和验证方式。\n",
+            "验证记录.md": f"# 验证记录\n\n- 工作台任务：{item.id}\n- 待 Pi 记录可重复的验证信号与结果。\n",
+            "复核记录.md": f"# 复核记录\n\n- 工作台任务：{item.id}\n- 待 Pi 按 Standards 与 Spec 双轴记录复核结论。\n",
+        }
+        for name, content in templates.items():
+            path = package / name
+            if not path.exists():
+                path.write_text(content, encoding="utf-8")
+        matrix_path = package / "验收矩阵.md"
+        if not matrix_path.exists():
+            matrix_path.write_text(acceptance_matrix_markdown(item), encoding="utf-8")
+    return package
+
+
+def build_acceptance_matrix(item: WorkItem) -> list[dict]:
+    context = " ".join(filter(None, [item.title, item.description, item.prompt, item.module_key])).lower()
+    platform = any(keyword in context for keyword in ("fuyun", "浮云", "表单", "编排", "低代码", "元数据"))
+    code = any(keyword in context for keyword in ("代码", "后端", "接口", "服务", "java", "vue", "api", "测试"))
+    data = any(keyword in context for keyword in ("数据库", "数据", "字段", "表", "导入", "同步", "sql"))
+    return [
+        {
+            "id": "scope",
+            "layer": "需求与范围",
+            "required": True,
+            "requirement": "逐条对应任务目标、非目标和复核补充，确认最终口径。",
+            "verification": "需求/工单与复核意见逐条勾稽",
+            "status": "pending",
+            "evidence": "",
+        },
+        {
+            "id": "platform",
+            "layer": "平台/配置",
+            "required": platform,
+            "requirement": "确认实际生效的表单、列表、编排或配置对象；不适用时写明依据。",
+            "verification": "写前快照、写后回读、版本/对象 ID 断言",
+            "status": "pending",
+            "evidence": "",
+        },
+        {
+            "id": "code",
+            "layer": "代码/服务",
+            "required": code,
+            "requirement": "确认代码改动、接口契约和单元/静态验证；无代码改动时明确记录。",
+            "verification": "可重复命令、测试结果、Git diff",
+            "status": "pending",
+            "evidence": "",
+        },
+        {
+            "id": "data",
+            "layer": "数据/数据库",
+            "required": data,
+            "requirement": "确认字段映射、写入/更新范围、判重和回滚边界；不适用时写明依据。",
+            "verification": "SQL/接口探针、写后回读、精确回滚参考",
+            "status": "pending",
+            "evidence": "",
+        },
+        {
+            "id": "runtime",
+            "layer": "运行时/业务",
+            "required": True,
+            "requirement": "沿真实入口验证成功、失败、边界和权限场景；无法实跑必须留下人工步骤。",
+            "verification": "业务账号操作或可重复 API 探针，记录预期结果",
+            "status": "pending",
+            "evidence": "",
+        },
+        {
+            "id": "evidence",
+            "layer": "回归/交付证据",
+            "required": True,
+            "requirement": "汇总改动文件、审计、验证记录、遗留风险和人工验收项。",
+            "verification": "工作包三件套/任务报告与事件记录齐全",
+            "status": "pending",
+            "evidence": "",
+        },
+    ]
+
+
+def acceptance_matrix_markdown(item: WorkItem) -> str:
+    matrix = _acceptance_matrix(item)
+    lines = ["# 跨层验收矩阵", "", f"- 工作台任务：{item.id}", f"- 标题：{item.title}", "", "| 层 | 必检 | 验收要求 | 验证方式 | 状态 | 证据 |", "|---|---|---|---|---|---|"]
+    for row in matrix:
+        required = "是" if row["required"] else "确认是否适用"
+        lines.append(f"| {row['layer']} | {required} | {row['requirement']} | {row['verification']} | {row['status']} | {row['evidence']} |")
+    lines.extend(["", "> `status` 初始为 `pending`。Pi 必须在验证后填写为 `passed`、`failed` 或 `n/a`，并补证据路径。"])
+    return "\n".join(lines) + "\n"
+
+
+def _acceptance_matrix(item: WorkItem) -> list[dict]:
+    if item.acceptance_matrix:
+        try:
+            matrix = json.loads(item.acceptance_matrix)
+            if isinstance(matrix, list):
+                return matrix
+        except json.JSONDecodeError:
+            pass
+    return build_acceptance_matrix(item)
+
+
+def prepare_acceptance_matrix(db: Session, item: WorkItem, project: Project) -> list[dict]:
+    matrix = _acceptance_matrix(item)
+    if not item.acceptance_matrix:
+        item.acceptance_matrix = json.dumps(matrix, ensure_ascii=False)
+    add_event(db, item.id, "acceptance_matrix_ready", "任务启动前已准备跨层验收矩阵", {"layers": [row["id"] for row in matrix]})
+    package = work_package_path(item, project)
+    if package and item.mode == "delivery":
+        matrix_path = package / "验收矩阵.md"
+        if not matrix_path.exists():
+            matrix_path.write_text(acceptance_matrix_markdown(item), encoding="utf-8")
+    return matrix
+
+
+_ACCEPTANCE_LAYER_IDS = {
+    "需求与范围": "scope",
+    "平台/配置": "platform",
+    "代码/服务": "code",
+    "数据/数据库": "data",
+    "运行时/业务": "runtime",
+    "回归/交付证据": "evidence",
+}
+
+
+def _read_acceptance_matrix_markdown(path: Path) -> dict[str, dict[str, str]]:
+    if not path.is_file():
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 6:
+            continue
+        layer_id = _ACCEPTANCE_LAYER_IDS.get(cells[0])
+        if not layer_id or cells[4] not in {"passed", "failed", "n/a", "pending"}:
+            continue
+        result[layer_id] = {"status": cells[4], "evidence": cells[5]}
+    return result
+
+
+def backfill_acceptance_matrix(db: Session, item: WorkItem, project: Project, result_summary: str | None = None) -> list[dict]:
+    matrix = _acceptance_matrix(item)
+    package = work_package_path(item, project)
+    updates = _read_acceptance_matrix_markdown(package / "验收矩阵.md") if package else {}
+    changed = 0
+    for row in matrix:
+        update = updates.get(row.get("id"))
+        if not update:
+            continue
+        if row.get("status") != update["status"] or row.get("evidence") != update["evidence"]:
+            row["status"] = update["status"]
+            row["evidence"] = update["evidence"]
+            changed += 1
+    item.acceptance_matrix = json.dumps(matrix, ensure_ascii=False)
+    add_event(
+        db,
+        item.id,
+        "acceptance_matrix_backfilled",
+        f"任务完成时已回填跨层验收矩阵（同步 {changed} 层）",
+        {"source": str(package / "验收矩阵.md") if package else "none", "updated_layers": changed},
+    )
+    return matrix
+
+
+def acceptance_matrix_prompt(item: WorkItem) -> str:
+    lines = ["跨层验收矩阵（启动前已生成，必须逐层核验并在交付文档中更新状态）："]
+    for row in _acceptance_matrix(item):
+        required = "必检" if row["required"] else "确认适用性"
+        lines.append(f"- [{row['id']}] {row['layer']}（{required}）：{row['requirement']} 验证：{row['verification']}")
+    return "\n".join(lines)
+
+
 def add_event(db: Session, work_item_id: str, kind: str, message: str, payload: dict | None = None) -> None:
     db.add(
         TaskEvent(
@@ -97,6 +387,133 @@ def add_event(db: Session, work_item_id: str, kind: str, message: str, payload: 
             payload=json.dumps(payload, ensure_ascii=False) if payload else None,
         )
     )
+
+
+def _git(repo: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Git 命令执行失败：{exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "未知错误").strip()
+        raise ValueError(f"Git {' '.join(args)} 失败：{detail[:2000]}")
+    return result.stdout.strip()
+
+
+def _review_baseline(db: Session, item: WorkItem) -> dict:
+    event = (
+        db.query(TaskEvent)
+        .filter(TaskEvent.work_item_id == item.id, TaskEvent.kind == "review_baseline")
+        .order_by(TaskEvent.id)
+        .first()
+    )
+    if event is None or not event.payload:
+        raise ValueError("缺少任务执行前 Git 基线，不能自动提交")
+    try:
+        return json.loads(event.payload)
+    except json.JSONDecodeError as exc:
+        raise ValueError("任务执行前 Git 基线无效，不能自动提交") from exc
+
+
+def commit_and_push_work_item(db: Session, item: WorkItem, project: Project) -> list[str]:
+    other_active = (
+        db.query(WorkItem)
+        .filter(
+            WorkItem.project_id == item.project_id,
+            WorkItem.id != item.id,
+            WorkItem.status.in_(ACTIVE_PROJECT_STATUSES),
+        )
+        .first()
+    )
+    if other_active:
+        raise ValueError(f"同项目任务《{other_active.title}》仍在执行或复核，不能自动提交")
+
+    current_review = latest_review(db, item.id)
+    current_run = db.get(ExecutionRun, current_review.run_id) if current_review else None
+    if current_run:
+        conflicting_run = (
+            db.query(ExecutionRun)
+            .join(WorkItem, WorkItem.id == ExecutionRun.work_item_id)
+            .filter(
+                WorkItem.project_id == item.project_id,
+                WorkItem.id != item.id,
+                ExecutionRun.started_at <= datetime.now().astimezone(),
+                (ExecutionRun.ended_at.is_(None) | (ExecutionRun.ended_at >= current_run.started_at)),
+            )
+            .first()
+        )
+        if conflicting_run:
+            raise ValueError("本任务执行期间同项目还有其他任务运行，不能安全区分 Git 改动")
+
+    baseline = _review_baseline(db, item)
+    dirty_at_start = [entry.get("path", ".") for entry in baseline.get("repositories", []) if entry.get("status")]
+    if dirty_at_start:
+        raise ValueError(f"任务启动前已有未提交改动，不能自动提交：{', '.join(dirty_at_start)}")
+
+    from services.pi_workbench_service import _repo_label, _review_repositories
+
+    repositories = _review_repositories(project.repo_path)
+    if not repositories:
+        raise ValueError("项目下未发现 Git 仓库，不能自动提交")
+
+    title = " ".join(item.title.split())
+    message = f"#{item.external_id} {title}" if item.external_id else title
+    pending_pushes: list[tuple[Path, str, str]] = []
+    published: list[str] = []
+    for repo in repositories:
+        label = _repo_label(project.repo_path, repo)
+        status = _git(repo, "status", "--porcelain", "--untracked-files=normal")
+        if status:
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", message)
+            head = _git(repo, "rev-parse", "HEAD")
+            add_event(db, item.id, "git_commit_created", f"已在 [{label}] 创建提交 {head[:12]}", {"repo": label, "commit": head})
+            db.commit()
+            pending_pushes.append((repo, label, head))
+            continue
+
+        head = _git(repo, "rev-parse", "HEAD")
+        prior_commit = (
+            db.query(TaskEvent)
+            .filter(TaskEvent.work_item_id == item.id, TaskEvent.kind == "git_commit_created")
+            .order_by(desc(TaskEvent.id))
+            .all()
+        )
+        if any((json.loads(event.payload or "{}").get("repo"), json.loads(event.payload or "{}").get("commit")) == (label, head) for event in prior_commit):
+            pending_pushes.append((repo, label, head))
+
+    if not pending_pushes:
+        raise ValueError("没有检测到本任务可提交的代码改动")
+
+    for repo, label, head in pending_pushes:
+        branch = _git(repo, "symbolic-ref", "--short", "HEAD")
+        upstream = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if upstream.returncode == 0:
+            _git(repo, "push")
+        else:
+            remotes = _git(repo, "remote").splitlines()
+            if "origin" not in remotes:
+                raise ValueError(f"Git [{label}] 当前分支没有上游，也没有 origin 远程仓库")
+            _git(repo, "push", "-u", "origin", branch)
+        add_event(db, item.id, "git_push_completed", f"已推送 [{label}] {head[:12]}", {"repo": label, "commit": head})
+        db.commit()
+        published.append(f"[{label}] {head[:12]}")
+    return published
 
 
 def create_project(db: Session, payload: ProjectCreate) -> Project:
@@ -115,6 +532,38 @@ def create_project(db: Session, payload: ProjectCreate) -> Project:
     db.commit()
     db.refresh(project)
     return project
+
+
+def create_project_from_template(db: Session, payload: ProjectTemplateCreate) -> Project:
+    name = payload.name.strip()
+    directory_name = payload.directory_name.strip()
+    if db.query(Project).filter(Project.name == name).first():
+        raise ValueError("项目名称已存在")
+    if not NEW_DEV_PROJECT_COMMAND.is_file():
+        raise ValueError(f"项目创建命令不存在: {NEW_DEV_PROJECT_COMMAND}")
+
+    try:
+        result = subprocess.run(
+            [str(NEW_DEV_PROJECT_COMMAND), directory_name, payload.project_type],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("项目创建超时") from exc
+    if result.returncode:
+        raise ValueError((result.stderr or result.stdout or "项目创建失败").strip())
+
+    return create_project(
+        db,
+        ProjectCreate(
+            name=name,
+            repo_path=str(NEW_DEV_PROJECT_ROOT / directory_name),
+            redmine_project_id=payload.redmine_project_id,
+            color=payload.color,
+        ),
+    )
 
 
 def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
@@ -142,7 +591,15 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
     title = (issue or {}).get("subject") or (payload.title or "").strip()
     if not title:
         raise ValueError("本地任务必须填写标题")
-    description = (issue or {}).get("description") or payload.description.strip()
+    description = str(issue.get("description") or "") if issue is not None else payload.description.strip()
+    prompt = payload.prompt.strip() if payload.prompt else None
+    if issue and payload.description.strip():
+        prompt = payload.description.strip()
+    mode = payload.mode or ("delivery" if issue else "investigate")
+    if mode not in WORK_ITEM_MODES:
+        raise ValueError("任务模式无效")
+    if payload.executor == "rclaude" and mode != "investigate":
+        raise ValueError("rClaude 当前只支持探索排查任务")
     item = WorkItem(
         id=new_id(),
         project_id=project.id,
@@ -152,10 +609,13 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
         external_id=payload.redmine_issue_id,
         source_snapshot=json.dumps(issue, ensure_ascii=False) if issue else None,
         status="queued",
+        mode=mode,
+        executor=payload.executor,
         priority=payload.priority,
         module_key=normalize_module_key(payload.module_key),
-        prompt=payload.prompt.strip() if payload.prompt else None,
+        prompt=prompt,
     )
+    item.acceptance_matrix = json.dumps(build_acceptance_matrix(item), ensure_ascii=False)
     db.add(item)
     # TaskEvent has only the foreign-key ID, so flush the parent before adding it.
     db.flush()
@@ -165,11 +625,47 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
     return item
 
 
-def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | None = None) -> str:
+# 排查类措辞：任务票面在问因果（排查/为什么/是否…导致），改动前必须先证根因（8-22 复盘建议③，源自 3a840699 邮件附件任务被回退）
+DIAGNOSTIC_WORDING_RE = re.compile(r"排查|为什么|为何|什么原因|是否.{0,12}导致|定位(?:问题|原因|根因)|查明|根因")
+
+# 克隆/定制类措辞：整页复制或模块定制的最高频驳回是搬运不全（8-28 复盘，源自新加坡 7000 系列 5b8b6706/d625a208 按钮、导入模板、必填标记漏搬）
+CLONE_WORDING_RE = re.compile(r"定制|克隆|照搬|仿照|(?:页面|模块|表单|列表|菜单)[^，。\n]{0,8}复制|复制[^，。\n]{0,8}(?:页面|模块|表单|列表|菜单)")
+
+
+def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | None = None, knowledge_recall: dict | None = None) -> str:
     source = f"Redmine 工单 #{item.external_id}" if item.external_id else "本地任务"
-    task_context = item.prompt or item.description or item.title
+    if item.external_id:
+        task_context = f"Redmine 工单描述：\n{item.description or '无'}"
+        if item.prompt:
+            task_context += f"\n\n用户补充说明：\n{item.prompt}"
+    else:
+        task_context = item.prompt or item.description or item.title
     continuation = f"\n\n复核补充要求：\n{item.next_prompt}" if item.next_prompt else ""
-    escalation_context = f"\n\nCodex 协助诊断结论：\n{codex_escalation}" if codex_escalation else ""
+    escalation_context = f"\n\n只读协助诊断结论：\n{codex_escalation}" if codex_escalation else ""
+    acceptance_context = acceptance_matrix_prompt(item)
+    knowledge_context = recall_prompt(knowledge_recall or {"sources": []})
+    package = work_package_path(item, project)
+    mode = work_item_mode(item)
+    mode_guidance = {
+        "investigate": "本轮为探索排查：只读定位、复现和验证，不得修改项目文件、数据库或 Fuyun 配置；fuyun_get 等取证输出保存到 /tmp。确需实施修改时，直接执行目标写操作，门禁会弹出「升级为普通变更」确认并自动初始化工作包——不要用 ask_workbench 请求升级或分配工作包，阻塞回复不会改变任务模式。",
+        "change": f"本轮为普通变更：工作台负责 Git 基线和人工复核；不要求工作包三件套。涉及 Fuyun 写入时，证据必须写入 {package}/evidence/。",
+        "delivery": f"本轮为正式交付：工作台已初始化 {package} 及开发切片、验证记录、复核记录；完成前补齐三件套和 Fuyun 审计。",
+    }[mode]
+    diagnostic_source = " ".join(filter(None, [item.title, item.description, item.prompt]))
+    if mode in ("change", "delivery") and DIAGNOSTIC_WORDING_RE.search(diagnostic_source):
+        mode_guidance += (
+            "任务措辞含排查/因果疑问：先根因后改动——动手修改前用证据（日志、复现、源码链路）锁定失败环节，"
+            "并把根因结论与证据写进完成报告；根因未证实时不得按猜测改实现，"
+            "若不同根因对应不同改法且缺乏决定性证据，按第 2 条上抛确认。"
+        )
+    if mode in ("change", "delivery") and CLONE_WORDING_RE.search(diagnostic_source):
+        mode_guidance += (
+            "任务措辞含页面克隆/模块定制：动手前先以源对象为基准枚举搬运全集，完成报告必须包含独立的 `## 克隆对象清单` 段落，"
+            "逐项写「对象 → 搬/改/不搬 → 依据」。至少覆盖这些维度——菜单入口与按钮全集（含权限码）、"
+            "表单栏位与必填标记、字段校验规则与事件绑定（长度/格式/字典/回车联动）、列表栏位与查询条件、"
+            "导入导出模板（栏位与必填说明）、后端接口与数据表。定制要求改语义的对象（如必填改非必填、校验位数调整）"
+            "归入「改」并确认源行为已被替换而非残留；「不搬」必须给依据，清单未覆盖上述维度视为未完成。"
+        )
     return f"""你正在由 Agent Workbench 执行一个受控开发任务。
 
 项目：{project.name}
@@ -177,46 +673,190 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
 模块：{item.module_key or '未指定（独占整个项目）'}
 任务来源：{source}
 任务标题：{item.title}
+任务模式：{WORK_ITEM_MODE_LABELS[mode]}
+工作包：{package or '无（只读探索任务）'}
 任务内容：
 {task_context}{continuation}
 
     {escalation_context}
 
+{acceptance_context}
+
+{knowledge_context}
+
 执行要求：
-1. 先确认本任务需求。
-2. 浮云读写统一使用 Pi 当前已注册的 `fuyun_*` 工具并遵守其门禁，工作台不重复定义具体写入协议。
-3. 遇到其他权限、信息或环境阻塞时，明确请求用户处理，不要猜测绕过。
-4. 不提交、不推送、不合并、不部署，也不要更新 Redmine 状态或登记工时。
-5. 完成后说明：改动内容、验证命令及结果、遗留风险，供用户复核。
-6. 完成报告必须包含独立的 `## 浮云平台变更` 段落。仅记录本任务实际写入浮云平台的表单、列表、对象或元数据，写清名称/编码、ID、版本变化和具体属性；Git 代码、测试和 work/ 文件不得写入该段落。没有平台写入时写 `- 无（仅代码改动或只读排查）`。
-7. Codex 协助诊断仅提供第三次复核驳回后的排障证据，不替代也不重复 Pi 自身的 reviewer 流程。
+1. 先只读预检需求、问题信号、实际生效链路和最小改动方案。根因与最小方案明确后直接执行修改，不要仅为确认方案请求用户。
+2. 只有缺少决定性信息、存在会显著改变实现或影响范围的多种解读，或目标对象冲突导致无法继续实施时，才通过工作台请求用户处理；不要把普通技术取舍上抛，阻塞提问的开头必须先用一两句概述已完成的改动和当前卡点。改动已完成、仅剩人工验证或业务回归的情形不得阻塞：把待验证操作步骤和预期结果写入验证记录与完成报告后直接完成，交人工复核时一并回归。工作区存在非本任务产生的未跟踪或未提交文件不属于需要请求的情形：默认保留不动、只修改本任务相关文件，并在完成报告中列出这些既有文件。
+3. {mode_guidance}
+4. 涉及 Fuyun、凭证与业务验证时，遵守当前 Pi 已注入的全局提示、项目上下文和工具门禁；工作台不重复定义写入协议。
+5. 不提交、不推送、不合并、不部署，也不要更新 Redmine 状态或登记工时。
+6. 完成后说明：完成报告开头必须是三行「改动摘要」，让复核者一眼看清——第一行改动落点（改了哪些文件/平台对象，逐个列名），第二行行为变化（改前→改后），第三行业务效果（票面诉求如何被满足）；摘要之后再展开：改动内容、验证命令及结果、待人工验证清单（如有，逐条写操作步骤与预期结果）、遗留风险，供用户复核。
+7. 动手前先盘点与改动目标同构或共用的关联对象，完成报告必须包含独立的 `## 同构对象清单` 段落：逐个列出并写「对象 → 改/不改 → 理由」。至少核查这些维度——共用同一元数据的其他国别（国内/台湾/泰国）、成对的正确表/错误表、企业/集团/EDI 同构页面、主表对应的 `_temp` 暂存表、同一字段涉及的列表+表单+导入导出模板。「不改」也必须给判断依据（防共用泄漏），「改」的对象逐个落实后才算完成；确认无同构对象时写 `- 无（说明排查过哪些维度）`。
+8. 完成报告必须包含独立的 `## 浮云平台变更` 段落。仅记录本任务实际写入浮云平台的表单、列表、对象或元数据，写清名称/编码、ID、版本变化和具体属性；Git 代码、测试和 work/ 文件不得写入该段落。没有平台写入时写 `- 无（仅代码改动或只读排查）`。
+9. 并行只读诊断只提供首次复核驳回后的排障证据，不替代也不重复 Pi 自身的 reviewer 流程；收到诊断补充时，将其与当前方案对照后再决定是否调整。
+10. 完成前逐项更新跨层验收矩阵（有工作包时更新 `验收矩阵.md`，否则把矩阵状态写入完成报告）；完成报告末尾增加 `## 知识召回复盘`，按召回 ID 标记命中或未命中并说明实际采用内容。
+11. Git 只读检查逐条执行并限制输出，不要把 `git diff`、`git status` 等串成长 Bash 命令；工作台已设置 `GIT_OPTIONAL_LOCKS=0`，不得自行覆盖。长命令超时会中断 Git 并可能遗留锁文件。
 """
+
+
+def build_rclaude_prompt(item: WorkItem, project: Project, knowledge_recall: dict | None = None) -> str:
+    source = f"Redmine 工单 #{item.external_id}" if item.external_id else "本地任务"
+    if item.external_id:
+        task_context = f"Redmine 工单描述：\n{item.description or '无'}"
+        if item.prompt:
+            task_context += f"\n\n用户补充说明：\n{item.prompt}"
+    else:
+        task_context = item.prompt or item.description or item.title
+    return f"""你正在通过 Agent Workbench 使用 rclaude 执行远端探索排查。
+
+项目：{project.name}
+Mac 项目目录：{project.repo_path}
+任务来源：{source}
+任务标题：{item.title}
+任务内容：
+{task_context}
+
+{recall_prompt(knowledge_recall or {'sources': []})}
+
+这是只读排查任务：只做定位、读取、复现和验证，不修改项目文件、数据库、Fuyun 配置或远端环境；不提交、推送、部署或更新 Redmine。
+完成后直接给出根因、证据、最小改动建议、已执行命令及结果、待人工确认项。若信息不足，明确缺少什么，不要等待工作台交互。
+"""
+
+
+def _work_package_report_text(item: WorkItem) -> str | None:
+    if not item.work_package_path:
+        return None
+    report_path = Path(item.work_package_path) / "完成报告.md"
+    try:
+        if report_path.is_file():
+            return report_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return None
+
+
+def extract_fuyun_change_summary_for_item(item: WorkItem) -> str | None:
+    # 完成报告.md 是「浮云平台变更」段落的权威载体（执行要求写在文件里）；
+    # 最终消息可能只是浓缩指针（RM-218650 实证），先读文件、再回退消息。
+    report = _work_package_report_text(item)
+    if report:
+        structured = _fuyun_change_section(report.splitlines())
+        if structured is not None:
+            return structured or "无浮云平台变更。"
+    return extract_fuyun_change_summary(item.result_summary)
 
 
 def extract_fuyun_change_summary(result_summary: str | None) -> str | None:
     if not result_summary:
         return None
     lines = result_summary.splitlines()
+    structured = _fuyun_change_section(lines)
+    if structured is not None:
+        return structured or "无浮云平台变更。"
+
+    # 兼容早期报告：有实际 fuyun_write 证据，但只把变更写在“已完成/改动内容”段。
+    if "fuyun_write" in result_summary.lower():
+        legacy = _report_section(lines, {"已完成", "改动内容", "变更内容"})
+        if legacy:
+            return f"以下内容从完成报告兼容提取：\n{legacy}"
+
+    # 部分旧报告只写了 Fuyun 表模型属性，既没有结构化标题也没有工具名。
+    legacy_context = _legacy_fuyun_context(lines)
+    if legacy_context:
+        return f"以下内容从完成报告兼容提取：\n{legacy_context}"
+    return "历史任务未记录结构化的浮云平台变更。"
+
+
+def _fuyun_change_section(lines: list[str]) -> str | None:
+    headings = {"浮云平台变更", "平台变更", "本轮平台变更", "本轮追加的平台变更"}
+    for index, line in enumerate(lines):
+        heading = _fuyun_heading(line)
+        if heading in headings or ("平台" in heading and "变更" in heading):
+            section = []
+            for next_line in lines[index + 1 :]:
+                if _report_heading(next_line) or _plain_section_heading(next_line):
+                    break
+                section.append(next_line)
+            return "\n".join(section).strip()
+    return None
+
+
+def _fuyun_heading(line: str) -> str:
+    return _report_heading(line) or line.strip().strip("*").rstrip("：:").strip()
+
+
+def _plain_section_heading(line: str) -> bool:
+    heading = line.strip().strip("*").rstrip("：:").strip()
+    return any(heading == prefix or heading.startswith(prefix) for prefix in {"验证结果", "验证", "改动内容", "变更内容", "遗留风险", "待人工验证"})
+
+
+def _report_section(lines: list[str], headings: set[str]) -> str | None:
     start = None
     for index, line in enumerate(lines):
-        heading = line.strip().lstrip("#").strip().strip("*").strip().rstrip("：:")
-        if heading == "浮云平台变更":
+        if _report_heading(line) in headings:
             start = index + 1
             break
     if start is None:
-        return "历史任务未记录结构化的浮云平台变更。"
+        return None
     section = []
     for line in lines[start:]:
-        stripped = line.strip()
-        if stripped.startswith("#") or (stripped.startswith("**") and stripped.endswith("**")):
+        if _report_heading(line):
             break
         section.append(line)
-    content = "\n".join(section).strip()
-    return content or "无浮云平台变更。"
+    return "\n".join(section).strip()
+
+
+def _report_heading(line: str) -> str:
+    stripped = line.strip()
+    if stripped.startswith("#"):
+        return stripped.lstrip("#").strip().strip("*").strip().rstrip("：:")
+    if stripped.startswith("**") and stripped.endswith("**"):
+        return stripped.strip("*").strip().rstrip("：:")
+    return ""
+
+
+def _legacy_fuyun_context(lines: list[str]) -> str | None:
+    marker = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if "fuyun 表模型" in line.lower() or "浮云表模型" in line
+        ),
+        None,
+    )
+    if marker is None:
+        return None
+
+    start = max(0, marker - 3)
+    while start < marker and not lines[start].strip():
+        start += 1
+    context = "\n".join(line for line in lines[start : marker + 1] if line.strip())
+    return context or None
 
 
 def latest_review(db: Session, item_id: str) -> Review | None:
     return db.query(Review).filter(Review.work_item_id == item_id).order_by(desc(Review.created_at)).first()
+
+
+def latest_review_escalation_context(db: Session, item_id: str) -> str | None:
+    event = (
+        db.query(TaskEvent)
+        .filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "codex_escalation_ready")
+        .order_by(desc(TaskEvent.id))
+        .first()
+    )
+    if event is None:
+        return None
+    try:
+        payload = json.loads(event.payload or "{}")
+    except json.JSONDecodeError:
+        return None
+    summary = str(payload.get("summary") or "").strip()
+    if not summary:
+        return None
+    artifact_path = str(payload.get("artifact_path") or "").strip()
+    suffix = f"\n诊断文件：{artifact_path}" if artifact_path else ""
+    return f"并行只读诊断结论（仅供对碰，Pi 是唯一写入者）：\n{summary}{suffix}"
 
 
 def latest_blocker(db: Session, item_id: str) -> Blocker | None:
@@ -236,6 +876,7 @@ def project_dict(project: Project) -> dict:
 
 def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> dict:
     project = project or db.get(Project, item.project_id)
+    mode = work_item_mode(item)
     blocker = latest_blocker(db, item.id)
     review = latest_review(db, item.id)
     return {
@@ -245,23 +886,50 @@ def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> di
         "project_color": project.color if project else "#8e8e93",
         "title": item.title,
         "description": item.description,
+        "supplemental_description": item.prompt if item.external_id else None,
         "attachments": item_attachments(item),
         "source_type": item.source_type,
         "external_id": item.external_id,
         "status": item.status,
+        "mode": mode,
+        "mode_label": WORK_ITEM_MODE_LABELS[mode],
+        "executor": work_item_executor(item),
+        "executor_label": WORK_ITEM_EXECUTOR_LABELS[work_item_executor(item)],
         "priority": item.priority,
         "module_key": item.module_key,
+        "work_package_path": str(work_package_path(item, project)) if project and item.work_package_path else None,
+        "acceptance_matrix": _acceptance_matrix(item) if item.acceptance_matrix else None,
         "session_id": item.session_id,
         "result_summary": item.result_summary,
-        "fuyun_change_summary": extract_fuyun_change_summary(item.result_summary),
+        "fuyun_change_summary": extract_fuyun_change_summary_for_item(item),
         "diff_summary": item.diff_summary,
         "changed_files": (item.changed_files or "").splitlines(),
         "error": item.error,
+        "gateway_failure_count": db.query(TaskEvent).filter(TaskEvent.work_item_id == item.id, TaskEvent.kind == "gateway_error").count(),
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
         "blocker": blocker_dict(blocker) if blocker and blocker.status == "pending" else None,
         "review": review_dict(review) if review else None,
+        "knowledge_recall": knowledge_recall_summary(db, item.id),
     }
+
+
+def knowledge_recall_summary(db: Session, item_id: str) -> dict | None:
+    events = db.query(TaskEvent).filter(TaskEvent.work_item_id == item_id, TaskEvent.kind.in_(["knowledge_recall", "knowledge_recall_result"])).order_by(TaskEvent.id).all()
+    if not events:
+        return None
+    recalled = None
+    result = None
+    for event in events:
+        try:
+            payload = json.loads(event.payload or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        if event.kind == "knowledge_recall":
+            recalled = payload
+        else:
+            result = payload
+    return {"recalled": recalled, "result": result}
 
 
 def item_attachments(item: WorkItem) -> list[dict]:
@@ -343,8 +1011,42 @@ def snapshot(db: Session) -> dict:
 
 
 def item_events(db: Session, item_id: str) -> list[dict]:
-    events = db.query(TaskEvent).filter(TaskEvent.work_item_id == item_id).order_by(desc(TaskEvent.id)).limit(100).all()
-    return [
+    events = list(reversed(db.query(TaskEvent).filter(TaskEvent.work_item_id == item_id).order_by(desc(TaskEvent.id)).limit(100).all()))
+    restarted_run_ids = {
+        run_id
+        for (run_id,) in db.query(ExecutionRun.id)
+        .filter(
+            ExecutionRun.work_item_id == item_id,
+            ExecutionRun.status == "interrupted",
+            ExecutionRun.error == "工作台服务重启",
+        )
+        .all()
+    }
+    visible_events: list[TaskEvent] = []
+    repeated_events: list[TaskEvent] = []
+    pending_baseline: TaskEvent | None = None
+    for event in events:
+        if event.kind == "review_baseline":
+            if pending_baseline:
+                visible_events.append(pending_baseline)
+            pending_baseline = event
+            continue
+        if event.kind == "started":
+            payload = json.loads(event.payload) if event.payload else {}
+            if payload.get("run_id") in restarted_run_ids:
+                if pending_baseline:
+                    repeated_events.append(pending_baseline)
+                    pending_baseline = None
+                repeated_events.append(event)
+                continue
+        if pending_baseline:
+            visible_events.append(pending_baseline)
+            pending_baseline = None
+        visible_events.append(event)
+    if pending_baseline:
+        visible_events.append(pending_baseline)
+
+    serialized = [
         {
             "id": event.id,
             "kind": event.kind,
@@ -352,8 +1054,19 @@ def item_events(db: Session, item_id: str) -> list[dict]:
             "payload": json.loads(event.payload) if event.payload else None,
             "created_at": event.created_at.isoformat(),
         }
-        for event in events
+        for event in visible_events
     ]
+    if repeated_events:
+        serialized.append(
+            {
+                "id": f"service-recovery-{repeated_events[-1].id}",
+                "kind": "service_recovery_repeated",
+                "message": f"工作台服务重启期间的 {len(repeated_events) // 2} 次重复启动记录已折叠",
+                "payload": {"event_count": len(repeated_events)},
+                "created_at": repeated_events[-1].created_at.isoformat(),
+            }
+        )
+    return sorted(serialized, key=lambda event: event["created_at"], reverse=True)
 
 
 def update_module_key(db: Session, item: WorkItem, module_key: str | None) -> None:
@@ -379,6 +1092,9 @@ def reject_review(db: Session, item: WorkItem, payload: ReviewReject) -> bool:
     review.feedback = feedback
     review.decided_at = now
     config = get_settings().workbench
+    from services.codex_scout_service import review_escalation_label
+
+    executor_label = review_escalation_label()
     rejected_count = db.query(Review).filter(Review.work_item_id == item.id, Review.status == "rejected").count()
     already_escalated = db.query(TaskEvent).filter(
         TaskEvent.work_item_id == item.id,
@@ -389,13 +1105,20 @@ def reject_review(db: Session, item: WorkItem, payload: ReviewReject) -> bool:
         and rejected_count >= config.codex_escalation_rejection_threshold
         and already_escalated is None
     )
-    item.status = "running" if needs_codex else "queued"
+    diagnosis_context = latest_review_escalation_context(db, item.id)
+    item.status = "queued"
     item.next_prompt = feedback
-    item.error = "Codex 正在分析前三次复核反馈，完成后 Pi 将自动继续。" if needs_codex else None
-    message = "第 3 次复核未通过，等待 Codex 协助诊断" if needs_codex else "复核未通过，任务已重新排队"
+    if diagnosis_context:
+        item.next_prompt = f"{feedback}\n\n{diagnosis_context}"
+    item.error = None
+    message = "复核未通过，Pi 已重新排队"
+    if needs_codex:
+        message += f"；并行启动 {executor_label} 只读诊断"
+    elif diagnosis_context:
+        message += "；已附带首次驳回后的备用诊断结论"
     add_event(db, item.id, "review_rejected", message, {"feedback": feedback})
     if needs_codex:
-        add_event(db, item.id, "codex_escalation_started", "第 3 次复核驳回，已启动 Codex 只读协助诊断")
+        add_event(db, item.id, "codex_escalation_started", f"首次复核驳回，Pi 已继续修复；并行启动 {executor_label} 只读诊断")
     db.commit()
     return needs_codex
 
@@ -411,6 +1134,11 @@ def approve_review(db: Session, item: WorkItem, payload: ReviewApprove) -> None:
     if not notes:
         notes = f"已完成并验证：{item.title}" if item.external_id else item.result_summary or f"完成：{item.title}"
     hours = payload.hours if payload.resolve_redmine else None
+    if payload.commit_and_push:
+        project = db.get(Project, item.project_id)
+        if project is None:
+            raise ValueError("任务所属项目不存在")
+        commit_and_push_work_item(db, item, project)
     if item.external_id and payload.resolve_redmine:
         try:
             resolve_issue(item.external_id, notes, hours)

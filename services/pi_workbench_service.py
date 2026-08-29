@@ -7,6 +7,7 @@ import signal
 import shutil
 import subprocess
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -15,15 +16,32 @@ from sqlalchemy import desc, update
 
 from database.session import SessionLocal
 from logger import logger
-from models.workbench import Blocker, ExecutionRun, Project, Review, WorkItem
-from services.codex_scout_service import run_codex_escalation as run_codex_escalation_diagnosis
-from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, build_task_prompt, new_id
+from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
+from services.codex_scout_service import review_escalation_label, run_review_escalation as run_codex_escalation_diagnosis
+from services.knowledge_recall_service import recall_knowledge, recall_report
+from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, archive_stale_work_packages, backfill_acceptance_matrix, build_rclaude_prompt, build_task_prompt, ensure_work_package, new_id, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
 from settings import BASE_DIR, get_settings
 
 
 MAX_REVIEW_REPOS = 16
 MAX_WORK_FILES = 100
 _WORK_ITEM_ID = re.compile(r"RM-(\d+)", re.IGNORECASE)
+_GATEWAY_FAILURE_MARKERS = (
+    "connection error",
+    "gateway",
+    "econn",
+    "network error",
+    "fetch failed",
+    "connection timed out",
+    "request timed out",
+    "gateway timeout",
+    "502",
+    "503",
+    "504",
+    "429",
+)
+_WORKBENCH_MODE_CHANGE_NOTIFICATION = "[workbench-mode] change"
+_TEST_DIRECTORIES = {"test", "tests", "__tests__"}
 
 
 def now() -> datetime:
@@ -32,6 +50,21 @@ def now() -> datetime:
 
 def _pi_executable() -> str:
     configured = get_settings().workbench.pi_bin
+    if Path(configured).expanduser().exists():
+        return str(Path(configured).expanduser())
+    path = os.pathsep.join(
+        [
+            os.environ.get("PATH", ""),
+            str(Path.home() / ".local" / "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+    )
+    return shutil.which(configured, path=path) or configured
+
+
+def _rclaude_executable() -> str:
+    configured = get_settings().workbench.rclaude_bin
     if Path(configured).expanduser().exists():
         return str(Path(configured).expanduser())
     path = os.pathsep.join(
@@ -60,6 +93,122 @@ def _assistant_text(message: dict) -> str:
     ).strip()
 
 
+def _latest_pi_report(session_id: str, sessions_root: Path | None = None) -> str:
+    root = sessions_root or Path.home() / ".pi" / "agent" / "sessions"
+    suffix = f"_{session_id}.jsonl"
+    candidates = [path for path in root.glob("*/*.jsonl") if path.name.endswith(suffix)]
+    if not candidates:
+        raise ValueError("未找到当前 Pi session 的本地记录")
+    session_path = max(candidates, key=lambda path: path.stat().st_mtime_ns)
+    parents: dict[str, str | None] = {}
+    reports: dict[str, str] = {}
+    leaf_id: str | None = None
+    matched_session = False
+    try:
+        with session_path.open(encoding="utf-8") as session_file:
+            for line in session_file:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") == "session":
+                    matched_session = entry.get("id") == session_id
+                    continue
+                entry_id = entry.get("id")
+                if not isinstance(entry_id, str):
+                    continue
+                parent_id = entry.get("parentId")
+                parents[entry_id] = parent_id if isinstance(parent_id, str) else None
+                leaf_id = entry_id
+                message = entry.get("message")
+                if (
+                    entry.get("type") == "message"
+                    and isinstance(message, dict)
+                    and message.get("stopReason") == "stop"
+                ):
+                    text = _assistant_text(message)
+                    if text:
+                        reports[entry_id] = text
+    except OSError as exc:
+        raise ValueError(f"读取 Pi session 失败：{exc}") from exc
+    if not matched_session:
+        raise ValueError("Pi session 记录与当前任务不匹配")
+    while leaf_id:
+        if leaf_id in reports:
+            return reports[leaf_id]
+        leaf_id = parents.get(leaf_id)
+    raise ValueError("当前 Pi session 还没有新的完整 Agent 报告")
+
+
+def _message_error(message: dict) -> str:
+    """Extract provider failures from Pi's assistant message_end event."""
+    if message.get("role") != "assistant" or message.get("stopReason") != "error":
+        return ""
+    return str(message.get("errorMessage") or "").strip()
+
+
+def _gateway_warning(errors: list[str]) -> str:
+    if not errors:
+        return ""
+    count = len(errors)
+    detail = errors[-1].replace("\n", " ")[:500]
+    return f"本轮曾发生 {count} 次 Pi 网关连接失败，后续已继续执行；最近一次：{detail}"
+
+
+def _recall_for_run(db, item_id: str, run_id: str) -> dict | None:
+    events = (
+        db.query(TaskEvent)
+        .filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "knowledge_recall")
+        .order_by(desc(TaskEvent.id))
+        .all()
+    )
+    for event in events:
+        try:
+            payload = json.loads(event.payload or "{}")
+        except json.JSONDecodeError:
+            continue
+        if payload.get("run_id") == run_id:
+            return payload
+    return None
+
+
+def _latest_recall_for_session(db, item_id: str, session_id: str) -> dict | None:
+    events = (
+        db.query(TaskEvent)
+        .filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "knowledge_recall")
+        .order_by(desc(TaskEvent.id))
+        .all()
+    )
+    for event in events:
+        try:
+            payload = json.loads(event.payload or "{}")
+        except json.JSONDecodeError:
+            continue
+        if payload.get("session_id") == session_id:
+            return payload
+    return None
+
+
+def _knowledge_recall_message(recall: dict) -> str:
+    action = "已沿用上一轮" if recall.get("reused") else "已记录"
+    return f"{action}知识召回：{len(recall.get('sources', []))} 条来源"
+
+
+def _knowledge_recall_report_text(item: WorkItem, project: Project, final_text: str) -> str:
+    try:
+        package = work_package_path(item, project)
+        report = (package / "完成报告.md").read_text(encoding="utf-8") if package else ""
+    except (OSError, ValueError):
+        report = ""
+    return f"{final_text}\n\n{report}" if report else final_text
+
+
+def _git_read_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    return environment
+
+
 def _git_output(repo_path: str, args: list[str], limit: int = 60000) -> str:
     try:
         result = subprocess.run(
@@ -69,6 +218,7 @@ def _git_output(repo_path: str, args: list[str], limit: int = 60000) -> str:
             text=True,
             timeout=20,
             check=False,
+            env=_git_read_environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return str(exc)
@@ -108,6 +258,44 @@ def _status_files(status: str, label: str) -> list[str]:
     return [f"[{label}] {line[3:] if len(line) > 3 else line}" for line in status.splitlines() if line.strip()]
 
 
+def _untracked_files(repo: Path) -> list[str] | None:
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env=_git_read_environment(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("读取未跟踪文件失败 [%s]: %s", repo, exc)
+        return None
+    if result.returncode != 0:
+        logger.warning("读取未跟踪文件失败 [%s]: %s", repo, (result.stderr or result.stdout).strip())
+        return None
+    return [path for path in result.stdout.split("\0") if path]
+
+
+def _is_unit_test_file(path: str) -> bool:
+    parts = Path(path).parts
+    if any(part.casefold() in _TEST_DIRECTORIES for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    folded_name = name.casefold()
+    stem = Path(name).stem
+    return (
+        folded_name.startswith("test_")
+        or stem.casefold().endswith("_test")
+        or ".test." in folded_name
+        or ".spec." in folded_name
+        or stem.endswith("Test")
+        or stem.endswith("Tests")
+        or stem.endswith("TestCase")
+    )
+
+
 def capture_review_baseline(project_path: str) -> dict:
     repositories = []
     for repo in _review_repositories(project_path):
@@ -117,18 +305,79 @@ def capture_review_baseline(project_path: str) -> dict:
                 "path": label,
                 "head": _git_output(str(repo), ["rev-parse", "HEAD"], 200),
                 "status": _git_output(str(repo), ["status", "--short", "--untracked-files=normal"], 12000),
+                "untracked_files": _untracked_files(repo),
             }
         )
     return {"captured_at": now().isoformat(), "repositories": repositories}
+
+
+def _clear_stale_git_index_lock(repo: Path) -> bool:
+    lock = repo / ".git" / "index.lock"
+    if not lock.is_file():
+        return False
+    try:
+        result = subprocess.run(["lsof", "-t", str(lock)], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.stdout.strip():
+        return False
+    try:
+        lock.unlink()
+    except OSError as exc:
+        logger.warning("清理遗留 Git 锁失败 [{}]: {}", repo, exc)
+        return False
+    logger.info("已清理遗留 Git 锁 [{}]", repo)
+    return True
+
+
+def stage_new_non_test_files(project_path: str, baseline: dict | None) -> list[str]:
+    baseline_by_path = {entry["path"]: entry for entry in (baseline or {}).get("repositories", [])}
+    staged = []
+    for repo in _review_repositories(project_path):
+        label = _repo_label(project_path, repo)
+        entry = baseline_by_path.get(label)
+        if entry is None or not isinstance(entry.get("untracked_files"), list):
+            continue
+        existing = set(entry["untracked_files"])
+        current = _untracked_files(repo)
+        if current is None:
+            continue
+        new_files = sorted(path for path in set(current) - existing if not _is_unit_test_file(path))
+        if not new_files:
+            continue
+        _clear_stale_git_index_lock(repo)
+        try:
+            result = subprocess.run(
+                ["git", "add", "--", *new_files],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("自动暂存新增文件失败 [{}]: {}", label, exc)
+            continue
+        if result.returncode != 0:
+            logger.warning("自动暂存新增文件失败 [{}]: {}", label, (result.stderr or result.stdout).strip())
+            continue
+        staged.extend(f"[{label}] {path}" for path in new_files)
+    return staged
 
 
 def _work_package_files(project_path: str, item: WorkItem, started_at: datetime) -> list[str]:
     work_root = Path(project_path) / "work"
     if not work_root.is_dir():
         return []
-    identifiers = {str(item.external_id)} if item.external_id else set()
-    identifiers.update(_WORK_ITEM_ID.findall(f"{item.title}\n{item.description}"))
-    packages = [path for identifier in identifiers for path in work_root.glob(f"RM-{identifier}-*") if path.is_dir()]
+    packages: list[Path] = []
+    if item.work_package_path:
+        package = Path(item.work_package_path).resolve()
+        if package.is_dir() and package.is_relative_to(work_root.resolve()):
+            packages.append(package)
+    else:
+        identifiers = {str(item.external_id)} if item.external_id else set()
+        identifiers.update(_WORK_ITEM_ID.findall(f"{item.title}\n{item.description}"))
+        packages.extend(path for identifier in identifiers for path in work_root.glob(f"RM-{identifier}-*") if path.is_dir())
     changed = []
     for package in sorted(set(packages)):
         for current, directories, filenames in os.walk(package):
@@ -143,6 +392,24 @@ def _work_package_files(project_path: str, item: WorkItem, started_at: datetime)
                 if len(changed) >= MAX_WORK_FILES:
                     return changed
     return changed
+
+
+def _work_package_strays(project_path: str, item: WorkItem) -> list[str]:
+    if item.mode != "delivery" or not item.external_id:
+        return []
+    work_root = Path(project_path) / "work"
+    if not work_root.is_dir():
+        return []
+    issue_id = str(item.external_id)
+    issue_pattern = re.compile(rf"(?<!\d){re.escape(issue_id)}(?!\d)")
+    package_name = Path(item.work_package_path).name if item.work_package_path else ""
+    legacy_prefix = f"RM-{issue_id}-"
+    return sorted(
+        str(path.relative_to(project_path))
+        for path in work_root.iterdir()
+        if issue_pattern.search(path.name)
+        and not (path.is_dir() and (path.name == package_name if package_name else path.name.startswith(legacy_prefix)))
+    )
 
 
 def collect_review(
@@ -195,28 +462,23 @@ def _claim_queued_work_item(db, item_id: str) -> bool:
     ).rowcount == 1
 
 
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n[已截断：原文 {len(text)} 字符，仅保留前 {limit} 字符]"
+
+
+# 沉淀复用原开发会话执行，开发过程/完成报告/diff 均已在会话上下文中，
+# 只注入会话之外的新信息：复核结论、来源标注约定、Redmine 提醒（复用会话未挂 workbench-gate，Redmine 工具无门禁）。
 def _knowledge_capture_prompt(item: WorkItem, project: Project, review: Review | None) -> str:
-    files = (item.changed_files or "暂无改动文件记录")[:3000]
-    summary = (item.result_summary or "暂无完成报告")[:6000]
-    notes = (review.resolution_notes if review else "") or "用户已复核通过"
+    notes = _clip((review.resolution_notes if review else "") or "用户已复核通过", 3000)
     source = f"Redmine #{item.external_id}" if item.external_id else "本地任务"
+    source_suffix = f"，并同时标注 `{source}`" if item.external_id else ""
     return f"""/沉淀
 
-这是一个已通过人工复核的工作台任务。请根据当前会话中本轮开发过程，以及以下复核信息，严格按沉淀流程筛选并写入有长期价值的结论；无值得沉淀内容时明确跳过。不要修改项目代码、Redmine 或知识库的 wiki。
-
-若新增 raw 素材，文件开头必须写：`来源：工作台任务 {item.id}`；若有 Redmine 工单，同时写 `{source}`。raw 只能新增，不能修改或删除已有素材。
-
-项目：{project.name}
-任务来源：{source}
-任务标题：{item.title}
-任务说明：{item.description[:4000]}
-Agent 完成报告：
-{summary}
-
-用户复核说明：{notes[:3000]}
-代码变更摘要：{(item.diff_summary or "暂无")[:3000]}
-改动文件：
-{files}
+本任务已通过人工复核，复核说明：{notes}
+本轮为工作台任务 {item.id}（{project.name}·{source}·{item.title}）；新增 raw 素材开头必须写 `来源：工作台任务 {item.id}`{source_suffix}。
+按 chendian skill 流程筛选本轮会话中有长期价值的结论，无则明确跳过；不要更新 Redmine 状态或登记工时。
 """
 
 
@@ -249,6 +511,7 @@ def capture_knowledge(item_id: str) -> None:
             text=True,
             timeout=600,
             check=False,
+            env=_git_read_environment(),
         )
         output = (result.stdout or result.stderr or "").strip().replace("\n", " ")[:500]
         message = "沉淀命令已执行完成" if result.returncode == 0 else f"沉淀命令执行失败：{output or result.returncode}"
@@ -268,18 +531,33 @@ def capture_knowledge(item_id: str) -> None:
 
 
 class PiRuntime:
-    def __init__(self, item_id: str, run_id: str, project: Project, session_id: str, prompt: str) -> None:
+    def __init__(
+        self,
+        item_id: str,
+        run_id: str,
+        project: Project,
+        session_id: str,
+        prompt: str,
+        work_mode: str = "change",
+        work_package_path: str | None = None,
+        work_package_candidate: str | None = None,
+    ) -> None:
         self.item_id = item_id
         self.run_id = run_id
         self.project = project
         self.session_id = session_id
         self.prompt = prompt
+        self.work_mode = work_mode
+        self.work_package_path = work_package_path
+        self.work_package_candidate = work_package_candidate
         self.process: subprocess.Popen[str] | None = None
         self.write_lock = threading.Lock()
         self.final_text = ""
         self.last_error = ""
+        self.gateway_failures: list[str] = []
         self.settled = False
         self.restarting = False
+        self.work_package_cleanup_requested = False
         self.review_baseline: dict | None = None
 
     def start(self) -> None:
@@ -295,6 +573,25 @@ class PiRuntime:
             str(BASE_DIR / "extensions" / "workbench-gate.ts"),
             "--approve",
         ]
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "GALI_WORKBENCH": "1",
+                "GALI_WORK_ITEM_ID": self.item_id,
+                "GALI_WORK_MODE": self.work_mode,
+                "GALI_PROJECT_ROOT": self.project.repo_path,
+                "GALI_REVIEW_OWNER": "workbench",
+                "GIT_OPTIONAL_LOCKS": "0",
+            }
+        )
+        if self.work_package_path:
+            environment["GALI_WORK_PACKAGE"] = self.work_package_path
+        else:
+            environment.pop("GALI_WORK_PACKAGE", None)
+        if self.work_package_candidate:
+            environment["GALI_WORK_PACKAGE_CANDIDATE"] = self.work_package_candidate
+        else:
+            environment.pop("GALI_WORK_PACKAGE_CANDIDATE", None)
         self.process = subprocess.Popen(
             command,
             cwd=self.project.repo_path,
@@ -304,6 +601,7 @@ class PiRuntime:
             text=True,
             bufsize=1,
             start_new_session=True,
+            env=environment,
         )
         threading.Thread(target=self._read_stdout, name=f"pi-out-{self.item_id}", daemon=True).start()
         threading.Thread(target=self._read_stderr, name=f"pi-err-{self.item_id}", daemon=True).start()
@@ -412,14 +710,23 @@ class PiRuntime:
             if method in {"select", "confirm", "input", "editor"}:
                 self._create_blocker(event)
             elif method == "notify":
-                self._event("notification", str(event.get("message") or "Pi 通知"))
+                message = str(event.get("message") or "Pi 通知")
+                if message == _WORKBENCH_MODE_CHANGE_NOTIFICATION:
+                    self._upgrade_to_change_mode()
+                else:
+                    self._event("notification", message)
             return
         if event_type == "tool_execution_start":
             tool_name = str(event.get("toolName") or "tool")
             self._event("tool", f"正在执行 {tool_name}")
             return
         if event_type == "message_end":
-            text = _assistant_text(event.get("message") or {})
+            message = event.get("message") or {}
+            message_error = _message_error(message)
+            if message_error:
+                self._record_gateway_failure(message_error)
+                return
+            text = _assistant_text(message)
             if text:
                 self.final_text = text
             return
@@ -462,10 +769,26 @@ class PiRuntime:
         finally:
             db.close()
 
+    def _upgrade_to_change_mode(self) -> None:
+        db = SessionLocal()
+        try:
+            item = db.get(WorkItem, self.item_id)
+            project = db.get(Project, item.project_id) if item else None
+            if item is None or project is None or item.mode != "investigate":
+                return
+            item.mode = "change"
+            package = ensure_work_package(db, item, project)
+            self.work_mode = "change"
+            self.work_package_path = str(package) if package else None
+            self.review_baseline = _record_review_baseline(db, item, project)
+            add_event(db, item.id, "mode_upgraded", "探索任务已升级为普通变更", {"work_package_path": self.work_package_path})
+            db.commit()
+        finally:
+            db.close()
+
     def _complete(self) -> None:
         if self.settled:
             return
-        self.settled = True
         db = SessionLocal()
         try:
             item = db.get(WorkItem, self.item_id)
@@ -487,22 +810,73 @@ class PiRuntime:
                 item.status = "blocked"
                 db.commit()
                 return
-            stat, changed_files, diff = collect_review(
-                self.project.repo_path,
-                self.review_baseline,
-                item,
-                run.started_at,
-            )
+            strays = _work_package_strays(self.project.repo_path, item)
+            if strays:
+                if self.work_package_cleanup_requested:
+                    self._fail("当前工单仍有文件散落在 work/ 根目录，请按项目工作包约定整理后重试：\n" + "\n".join(strays))
+                    return
+                self.work_package_cleanup_requested = True
+                message = (
+                    "进入复核前检查发现当前工单有文件或目录散落在 work/ 根目录。"
+                    "请读取并遵守项目上下文中的工作包约定，将下列内容整理到当前工单工作包或删除一次性产物；"
+                    "不要改动其他工单内容。整理完成后继续给出完成报告：\n"
+                    + "\n".join(f"- {path}" for path in strays)
+                )
+                add_event(db, item.id, "work_package_cleanup_requested", "发现当前工单散落文件，已要求 Pi 整理", {"paths": strays})
+                db.commit()
+                self.send({"id": f"work-package-cleanup-{uuid4().hex}", "type": "prompt", "message": message})
+                return
+            self.settled = True
+            if self.work_mode == "investigate":
+                stat, changed_files, diff = "只读探索任务，未收集 Git 复核差异。", "", ""
+            else:
+                staged_files = stage_new_non_test_files(self.project.repo_path, self.review_baseline)
+                if staged_files:
+                    add_event(
+                        db,
+                        item.id,
+                        "git_files_staged",
+                        f"已自动暂存本轮新增的 {len(staged_files)} 个非测试文件",
+                        {"files": staged_files},
+                    )
+                stat, changed_files, diff = collect_review(
+                    self.project.repo_path,
+                    self.review_baseline,
+                    item,
+                    run.started_at,
+                )
             final_text = self.final_text or "Pi 已完成执行，请检查变更。"
+            backfill_acceptance_matrix(db, item, self.project, final_text)
+            recall = _recall_for_run(db, item.id, self.run_id)
+            if recall:
+                recall_result = recall_report(_knowledge_recall_report_text(item, self.project, final_text), recall)
+                add_event(
+                    db,
+                    item.id,
+                    "knowledge_recall_result",
+                    "已记录知识召回复盘" if recall_result["status"] == "reported" else "完成报告未记录知识召回命中情况",
+                    {"run_id": self.run_id, **recall_result},
+                )
+            gateway_warning = _gateway_warning(self.gateway_failures)
+            if gateway_warning:
+                final_text = f"{gateway_warning}\n\n{final_text}"
             run.status = "success"
             run.final_text = final_text
             run.ended_at = now()
-            item.status = "review"
             item.result_summary = final_text
             item.diff_summary = stat
             item.changed_files = changed_files
             item.next_prompt = None
-            item.error = None
+            item.error = gateway_warning
+            if self.work_mode == "investigate":
+                item.status = "done"
+                item.completed_at = now()
+                add_event(db, item.id, "completed", "探索任务已完成，无需人工复核")
+                db.commit()
+                _notify(f"探索任务《{item.title}》已完成")
+                return
+
+            item.status = "review"
             db.add(
                 Review(
                     id=new_id(),
@@ -518,8 +892,185 @@ class PiRuntime:
             _notify(f"任务《{item.title}》已完成执行，等待复核")
         finally:
             db.close()
-            if self.process and self.process.poll() is None:
+            if self.settled and self.process and self.process.poll() is None:
                 self.process.terminate()
+
+    def _record_gateway_failure(self, error: str) -> None:
+        detail = error.strip()[:2000]
+        self.gateway_failures.append(detail)
+        self.last_error = detail
+        self._event("gateway_error", f"Pi 网关连接失败（第 {len(self.gateway_failures)} 次）：{detail}")
+
+    def _fail(self, error: str) -> None:
+        self.settled = True
+        db = SessionLocal()
+        try:
+            item = db.get(WorkItem, self.item_id)
+            run = db.get(ExecutionRun, self.run_id)
+            if item and _is_current_runtime(self.item_id, self):
+                item.error = error[:12000]
+                if _is_gateway_failure(error):
+                    summary = (
+                        f"Pi 执行未完成：网关连接失败（session {self.session_id}）。\n"
+                        "Pi 已耗尽本轮连接重试，任务已转入复核；请确认网关恢复后使用“新会话重启任务”。"
+                    )
+                    item.status = "review"
+                    item.result_summary = summary
+                    item.diff_summary = "未生成完成报告：Pi 网关连接失败。"
+                    db.add(
+                        Review(
+                            id=new_id(),
+                            work_item_id=item.id,
+                            run_id=self.run_id,
+                            status="pending",
+                            summary=summary,
+                            diff_text=error[:12000],
+                        )
+                    )
+                    add_event(db, item.id, "gateway_failed", "Pi 网关连接多次失败，已转入待复核", {"error": error[:2000], "session_id": self.session_id})
+                    add_event(db, item.id, "review_ready", "网关连接失败，任务等待复核或新会话重启")
+                else:
+                    item.status = "failed"
+                    add_event(db, item.id, "failed", "Pi 执行失败", {"error": error[:2000]})
+            if run:
+                run.status = "failed"
+                run.error = error[:12000]
+                run.ended_at = now()
+            db.commit()
+            if item and _is_gateway_failure(error):
+                _notify(f"任务《{item.title}》网关连接多次失败，已进入待复核列表")
+        finally:
+            db.close()
+
+
+class RClaudeRuntime:
+    """Single-shot rclaude runner for workbench investigation tasks."""
+
+    def __init__(self, item_id: str, run_id: str, project: Project, session_id: str, prompt: str) -> None:
+        self.item_id = item_id
+        self.run_id = run_id
+        self.project = project
+        self.session_id = session_id
+        self.prompt = prompt
+        self.process: subprocess.Popen[str] | None = None
+        self.final_text = ""
+        self.last_error = ""
+        self.settled = False
+
+    def start(self) -> None:
+        self.process = subprocess.Popen(
+            [_rclaude_executable(), "--workbench"],
+            cwd=self.project.repo_path,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        assert self.process.stdin is not None
+        self.process.stdin.write(self.prompt)
+        self.process.stdin.close()
+        threading.Thread(target=self._read_stdout, name=f"rclaude-out-{self.item_id}", daemon=True).start()
+        threading.Thread(target=self._read_stderr, name=f"rclaude-err-{self.item_id}", daemon=True).start()
+
+    def shutdown(self) -> None:
+        self.settled = True
+        db = SessionLocal()
+        try:
+            item = db.get(WorkItem, self.item_id)
+            run = db.get(ExecutionRun, self.run_id)
+            if run and run.status == "running":
+                run.status = "interrupted"
+                run.error = "工作台服务停止"
+                run.ended_at = now()
+            if item and item.status == "running":
+                item.status = "queued"
+                item.next_prompt = "工作台服务曾停止，请重新执行远端排查任务。"
+                add_event(db, item.id, "interrupted", "服务停止，rClaude 任务将重新排队")
+            db.commit()
+        finally:
+            db.close()
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+
+    def _read_stdout(self) -> None:
+        assert self.process is not None and self.process.stdout is not None
+        try:
+            for line in self.process.stdout:
+                self._consume_event(line)
+            returncode = self.process.wait(timeout=5)
+            if not self.settled:
+                if returncode == 0:
+                    self._complete()
+                else:
+                    self._fail(self.last_error or f"rClaude 进程退出: {returncode}")
+        except Exception as exc:
+            if not self.settled:
+                self._fail(f"rClaude 输出读取失败: {exc}")
+        finally:
+            _remove_runtime(self.item_id, self)
+
+    def _read_stderr(self) -> None:
+        assert self.process is not None and self.process.stderr is not None
+        for line in self.process.stderr:
+            if line.strip():
+                self.last_error = line.strip()
+
+    def _consume_event(self, line: str) -> None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if event.get("type") == "result":
+            if event.get("is_error"):
+                self.last_error = str(event.get("result") or "rClaude 执行失败")
+            elif event.get("result"):
+                self.final_text = str(event["result"])
+            return
+        message = event.get("message")
+        if isinstance(message, dict):
+            text = _assistant_text(message)
+            if text:
+                self.final_text = text
+
+    def _complete(self) -> None:
+        if self.settled:
+            return
+        self.settled = True
+        db = SessionLocal()
+        try:
+            item = db.get(WorkItem, self.item_id)
+            run = db.get(ExecutionRun, self.run_id)
+            if item is None or run is None or not _is_current_runtime(self.item_id, self):
+                return
+            final_text = self.final_text or "rClaude 已完成远端排查，但未返回文本报告。"
+            backfill_acceptance_matrix(db, item, self.project, final_text)
+            recall = _recall_for_run(db, item.id, self.run_id)
+            if recall:
+                recall_result = recall_report(final_text, recall)
+                add_event(
+                    db,
+                    item.id,
+                    "knowledge_recall_result",
+                    "已记录知识召回复盘" if recall_result["status"] == "reported" else "完成报告未记录知识召回命中情况",
+                    {"run_id": self.run_id, **recall_result},
+                )
+            run.status = "success"
+            run.final_text = final_text
+            run.ended_at = now()
+            item.status = "done"
+            item.completed_at = now()
+            item.result_summary = final_text
+            item.diff_summary = "rClaude 远端只读排查，未收集 Git 复核差异。"
+            item.changed_files = ""
+            item.next_prompt = None
+            item.error = None
+            add_event(db, item.id, "completed", "rClaude 已完成远端只读排查，无需人工复核")
+            db.commit()
+            _notify(f"远端排查任务《{item.title}》已完成")
+        finally:
+            db.close()
 
     def _fail(self, error: str) -> None:
         self.settled = True
@@ -530,7 +1081,7 @@ class PiRuntime:
             if item and _is_current_runtime(self.item_id, self):
                 item.status = "failed"
                 item.error = error[:12000]
-                add_event(db, item.id, "failed", "Pi 执行失败", {"error": error[:2000]})
+                add_event(db, item.id, "failed", "rClaude 远端排查失败", {"error": error[:2000]})
             if run:
                 run.status = "failed"
                 run.error = error[:12000]
@@ -538,6 +1089,11 @@ class PiRuntime:
             db.commit()
         finally:
             db.close()
+
+
+def _is_gateway_failure(error: str) -> bool:
+    normalized = error.casefold()
+    return any(marker in normalized for marker in _GATEWAY_FAILURE_MARKERS)
 
 
 def _first_option(raw_options: str | None) -> str:
@@ -588,15 +1144,15 @@ def _codex_failure_context(db, item: WorkItem) -> str:
         .all()
     )
     sections = [
-        f"当前工作区改动摘要：{(item.diff_summary or '暂无')[:3000]}",
-        f"当前改动文件：{(item.changed_files or '暂无')[:3000]}",
+        f"当前工作区改动摘要：{_clip(item.diff_summary or '暂无', 3000)}",
+        f"当前改动文件：{_clip(item.changed_files or '暂无', 3000)}",
     ]
     for index, review in enumerate(reviews[-3:], start=max(1, len(reviews) - 2)):
         sections.append(
             "\n".join(
                 [
-                    f"第 {index} 次 Pi 执行摘要：{(review.summary or '暂无')[:4000]}",
-                    f"第 {index} 次人工复核反馈：{(review.feedback or '暂无')[:4000]}",
+                    f"第 {index} 次 Pi 执行摘要：{_clip(review.summary or '暂无', 4000)}",
+                    f"第 {index} 次人工复核反馈：{_clip(review.feedback or '暂无', 4000)}",
                 ]
             )
         )
@@ -609,16 +1165,15 @@ def schedule_codex_escalation(item_id: str) -> None:
 
 
 def _run_codex_escalation(item_id: str) -> None:
+    executor_label = review_escalation_label()
     db = SessionLocal()
     try:
         item = db.get(WorkItem, item_id)
-        if item is None or item.status != "running":
+        if item is None or item.status not in {"queued", "running", "review", "done"}:
             return
         project = db.get(Project, item.project_id)
         if project is None or not Path(project.repo_path).is_dir():
-            item.status = "queued"
-            item.error = None
-            add_event(db, item.id, "codex_escalation_failed", "Codex 协助诊断跳过：项目目录不存在")
+            add_event(db, item.id, "codex_escalation_failed", f"{executor_label} 协助诊断跳过：项目目录不存在")
             db.commit()
             return
         context = _codex_failure_context(db, item)
@@ -629,18 +1184,15 @@ def _run_codex_escalation(item_id: str) -> None:
     db = SessionLocal()
     try:
         item = db.get(WorkItem, item_id)
-        if item is None or item.status != "running":
+        if item is None:
             return
-        feedback = item.next_prompt or "请根据复核反馈继续修复。"
         if result is None:
-            suffix = "Codex 协助诊断已禁用，本轮按原复核反馈继续。"
-            add_event(db, item.id, "codex_escalation_failed", suffix)
+            add_event(db, item.id, "codex_escalation_failed", f"{executor_label} 协助诊断已禁用，Pi 已按复核反馈继续。")
         elif result.error:
-            suffix = f"{result.error}\n请按原复核反馈继续，不要等待 Codex。"
             add_event(db, item.id, "codex_escalation_failed", result.error)
         else:
-            suffix = (
-                "Codex 协助诊断结论（只读证据，Pi 仍是唯一写入者）：\n"
+            diagnosis = (
+                f"{executor_label} 协助诊断结论（只读证据，Pi 仍是唯一写入者）：\n"
                 f"{result.summary}\n"
                 f"诊断文件：{result.artifact_path}"
             )
@@ -648,12 +1200,36 @@ def _run_codex_escalation(item_id: str) -> None:
                 db,
                 item.id,
                 "codex_escalation_ready",
-                "Codex 协助诊断完成，Pi 将携带结论继续修复",
-                {"artifact_path": str(result.artifact_path) if result.artifact_path else None},
+                f"{executor_label} 协助诊断完成",
+                {"summary": result.summary, "artifact_path": str(result.artifact_path) if result.artifact_path else None},
             )
-        item.status = "queued"
-        item.next_prompt = f"{feedback}\n\n{suffix}"
-        item.error = None
+            if item.status == "running":
+                with _runtime_lock:
+                    runtime = _runtimes.get(item.id)
+                if runtime:
+                    try:
+                        runtime.send(
+                            {
+                                "id": f"diagnosis-{uuid4().hex}",
+                                "type": "prompt",
+                                "message": f"并行只读诊断已返回。请将其与当前修复方案对碰，按证据决定是否调整；Pi 仍是唯一写入者。\n\n{diagnosis}",
+                            }
+                        )
+                    except RuntimeError:
+                        item.next_prompt = f"{item.next_prompt or ''}\n\n{diagnosis}".strip()
+                        add_event(db, item.id, "codex_escalation_queued", f"{executor_label} 诊断已就绪，Pi 会话离线，结论已排入下一轮")
+                    else:
+                        add_event(db, item.id, "codex_escalation_delivered", f"{executor_label} 诊断已补发给运行中的 Pi 做对碰")
+                else:
+                    item.next_prompt = f"{item.next_prompt or ''}\n\n{diagnosis}".strip()
+                    add_event(db, item.id, "codex_escalation_queued", f"{executor_label} 诊断已就绪，结论已排入下一轮 Pi")
+            elif item.status == "queued":
+                item.next_prompt = f"{item.next_prompt or ''}\n\n{diagnosis}".strip()
+                add_event(db, item.id, "codex_escalation_queued", f"{executor_label} 诊断已就绪，结论已排入下一轮 Pi")
+            elif item.status == "review":
+                add_event(db, item.id, "codex_escalation_stored", f"{executor_label} 诊断已备用；本轮复核若再驳回将自动交给 Pi")
+            else:
+                add_event(db, item.id, "codex_escalation_unused", f"{executor_label} 诊断在任务完成后返回，已归档不再投递")
         db.commit()
     except Exception:
         logger.exception("Codex escalation handoff failed: {}", item_id)
@@ -663,10 +1239,22 @@ def _run_codex_escalation(item_id: str) -> None:
 
 def start_work_item(item_id: str) -> None:
     db = SessionLocal()
-    runtime: PiRuntime | None = None
+    runtime: PiRuntime | RClaudeRuntime | None = None
     try:
         item = db.get(WorkItem, item_id)
         if item is None:
+            return
+        existing_run = (
+            db.query(ExecutionRun)
+            .filter(ExecutionRun.work_item_id == item_id, ExecutionRun.status == "running")
+            .order_by(desc(ExecutionRun.started_at))
+            .first()
+        )
+        if existing_run:
+            # Repair a queue/run mismatch without creating another execution run.
+            item.status = "running"
+            item.session_id = existing_run.session_id
+            db.commit()
             return
         with _runtime_lock:
             existing_runtime = _runtimes.get(item.id)
@@ -684,17 +1272,32 @@ def start_work_item(item_id: str) -> None:
             item.error = "项目目录不存在"
             db.commit()
             return
+        package = ensure_work_package(db, item, project)
+        prepare_acceptance_matrix(db, item, project)
+        executor = work_item_executor(item)
+        if executor == "rclaude" and item.mode != "investigate":
+            raise ValueError("rClaude 当前只支持探索排查任务")
         session_id = item.session_id or uuid4().hex
         item.session_id = session_id
-        prompt = build_task_prompt(item, project)
+        run_id = new_id()
+        previous_recall = _latest_recall_for_session(db, item.id, session_id) if executor == "pi" else None
+        recall = recall_knowledge(item, project, previous_recall)
+        prompt = build_rclaude_prompt(item, project, knowledge_recall=recall) if executor == "rclaude" else build_task_prompt(item, project, knowledge_recall=recall)
         started_at = now()
-        run = ExecutionRun(id=new_id(), work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=started_at)
+        run = ExecutionRun(id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=started_at)
         db.add(run)
-        baseline = _record_review_baseline(db, item, project)
-        add_event(db, item.id, "started", "Pi 已领取任务并开始执行", {"run_id": run.id})
+        baseline = _record_review_baseline(db, item, project) if item.mode != "investigate" else None
+        add_event(db, item.id, "started", "rClaude 已领取远端排查任务" if executor == "rclaude" else "Pi 已领取任务并开始执行", {"run_id": run.id, "executor": executor})
+        add_event(db, item.id, "knowledge_recall", _knowledge_recall_message(recall), {"run_id": run.id, "session_id": session_id, **recall})
         db.commit()
-        runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
-        runtime.review_baseline = baseline
+        if executor == "rclaude":
+            runtime = RClaudeRuntime(item.id, run.id, project, session_id, prompt)
+        else:
+            runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
+            runtime.work_mode = item.mode
+            runtime.work_package_path = str(package) if package else None
+            runtime.work_package_candidate = str(proposed_work_package_path(item, project))
+            runtime.review_baseline = baseline
         with _runtime_lock:
             _runtimes[item.id] = runtime
         runtime.start()
@@ -704,7 +1307,7 @@ def start_work_item(item_id: str) -> None:
         if item:
             item.status = "failed"
             item.error = str(exc)
-            add_event(db, item.id, "failed", "无法启动 Pi", {"error": str(exc)})
+            add_event(db, item.id, "failed", "无法启动任务执行器", {"error": str(exc)})
             db.commit()
         _remove_runtime(item_id)
     finally:
@@ -735,6 +1338,66 @@ def respond_to_blocker(blocker_id: str, approved: bool, value: str | None) -> No
         blocker.resolved_at = now()
         add_event(db, item.id, "blocker_resolved", "阻塞已处理，任务继续执行", {"approved": approved})
         db.commit()
+    finally:
+        db.close()
+
+
+def send_work_item_supplement(item_id: str, message: str) -> None:
+    supplement = message.strip()
+    if not supplement:
+        raise ValueError("补充信息不能为空")
+    db = SessionLocal()
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is None:
+            raise ValueError("任务不存在")
+        if item.status != "running":
+            raise ValueError("只有执行中的任务可以补充信息")
+        prompt = f"用户补充信息：\n{supplement}\n\n请结合当前任务继续执行，并在后续验证中考虑这条补充信息。"
+        with _runtime_lock:
+            runtime = _runtimes.get(item.id)
+        if runtime:
+            runtime.send({"id": f"supplement-{uuid4().hex}", "type": "prompt", "message": prompt})
+            add_event(db, item.id, "supplement_sent", "已将补充信息发送给 Pi", {"message": supplement})
+        else:
+            queued = item.next_prompt.strip() if item.next_prompt else ""
+            item.next_prompt = f"{queued}\n\n{prompt}".strip() if queued else prompt
+            add_event(db, item.id, "supplement_queued", "Pi 会话暂时不在线，补充信息已排入下一轮", {"message": supplement})
+        db.commit()
+    finally:
+        db.close()
+
+
+def refresh_review_report(item_id: str) -> bool:
+    db = SessionLocal()
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is None:
+            raise ValueError("任务不存在")
+        if item.status != "review":
+            raise ValueError("只有待复核任务可以刷新 Agent 报告")
+        if work_item_executor(item) != "pi" or not item.session_id:
+            raise ValueError("当前任务没有可刷新的 Pi session")
+        review = (
+            db.query(Review)
+            .filter(Review.work_item_id == item.id, Review.status == "pending")
+            .order_by(desc(Review.created_at))
+            .first()
+        )
+        if review is None:
+            raise ValueError("未找到待复核记录")
+        report = _latest_pi_report(item.session_id)
+        if report == item.result_summary and report == review.summary:
+            return False
+        item.result_summary = report
+        item.error = None
+        review.summary = report
+        run = db.get(ExecutionRun, review.run_id)
+        if run:
+            run.final_text = report
+        add_event(db, item.id, "review_report_refreshed", "已从 Pi session 刷新 Agent 完成报告", {"session_id": item.session_id})
+        db.commit()
+        return True
     finally:
         db.close()
 
@@ -802,16 +1465,24 @@ def restart_pi_runtime(item_id: str) -> None:
         item.status = "running"
         item.error = None
         item.next_prompt = "Pi 已安全重启。请检查当前工作区和会话上下文，继续完成任务，并重新验证可能中断的操作。"
-        prompt = build_task_prompt(item, project)
+        package = ensure_work_package(db, item, project)
+        prepare_acceptance_matrix(db, item, project)
+        run_id = new_id()
+        recall = recall_knowledge(item, project, _latest_recall_for_session(db, item.id, session_id))
+        prompt = build_task_prompt(item, project, knowledge_recall=recall)
         item.next_prompt = None
-        run = ExecutionRun(id=new_id(), work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=now())
+        run = ExecutionRun(id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=now())
         db.add(run)
-        baseline = _record_review_baseline(db, item, project)
+        baseline = _record_review_baseline(db, item, project) if item.mode != "investigate" else None
         add_event(db, item.id, "pi_restarted", "Pi 已安全重启并继续原会话", {"run_id": run.id})
+        add_event(db, item.id, "knowledge_recall", _knowledge_recall_message(recall), {"run_id": run.id, "session_id": session_id, **recall})
         db.commit()
 
         new_runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
         new_runtime.review_baseline = baseline
+        new_runtime.work_mode = item.mode
+        new_runtime.work_package_path = str(package) if package else None
+        new_runtime.work_package_candidate = str(proposed_work_package_path(item, project))
         with _runtime_lock:
             if _runtimes.get(item.id) not in {None, old_runtime}:
                 raise RuntimeError("任务已有新的 Pi 会话")
@@ -839,6 +1510,52 @@ def restart_pi_runtime(item_id: str) -> None:
         db.close()
 
 
+def restart_pi_in_new_session(item_id: str) -> None:
+    """Discard the polluted Pi context and queue the task with a fresh session."""
+    db = SessionLocal()
+    runtime: PiRuntime | None = None
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is None:
+            raise ValueError("任务不存在")
+        if item.status not in {"running", "blocked", "review", "failed"}:
+            raise ValueError("当前状态不能在新会话中重启任务")
+        with _runtime_lock:
+            runtime = _runtimes.get(item.id)
+        if runtime:
+            runtime.stop_for_restart()
+            _remove_runtime(item.id, runtime)
+            old_run = db.get(ExecutionRun, runtime.run_id)
+        else:
+            old_run = (
+                db.query(ExecutionRun)
+                .filter(ExecutionRun.work_item_id == item.id)
+                .order_by(desc(ExecutionRun.started_at))
+                .first()
+            )
+        if old_run and old_run.status == "running":
+            old_run.status = "interrupted"
+            old_run.error = "用户要求切换到新 Pi 会话"
+            old_run.ended_at = now()
+        if old_run:
+            for blocker in db.query(Blocker).filter(Blocker.run_id == old_run.id, Blocker.status == "pending").all():
+                blocker.status = "cancelled"
+                blocker.response = "已切换到新 Pi 会话"
+                blocker.resolved_at = now()
+        review = db.query(Review).filter(Review.work_item_id == item.id, Review.status == "pending").all()
+        for entry in review:
+            entry.status = "superseded"
+            entry.decided_at = now()
+        item.session_id = uuid4().hex
+        item.status = "queued"
+        item.error = None
+        item.next_prompt = "此前 Pi 会话发生网关连接失败或上下文污染。请在全新 session 中从当前工作区状态重新检查并继续任务，不要假设此前会话已完成任何未确认操作。"
+        add_event(db, item.id, "pi_new_session_requested", "已切换到全新 Pi session，任务重新排队", {"session_id": item.session_id})
+        db.commit()
+    finally:
+        db.close()
+
+
 def retry_failed_item(item_id: str) -> None:
     db = SessionLocal()
     try:
@@ -858,6 +1575,7 @@ class WorkbenchScheduler:
         self.running = False
         self.thread: threading.Thread | None = None
         self.stop_event = threading.Event()
+        self._archive_sweep_at = 0.0
 
     def start(self) -> None:
         if self.running or not get_settings().workbench.enabled:
@@ -882,11 +1600,27 @@ class WorkbenchScheduler:
     def _recover(self) -> None:
         db = SessionLocal()
         try:
-            for run in db.query(ExecutionRun).filter(ExecutionRun.status == "running").all():
+            running_runs = db.query(ExecutionRun).filter(ExecutionRun.status == "running").all()
+            for run in running_runs:
                 run.status = "interrupted"
                 run.error = "工作台服务重启"
                 run.ended_at = now()
             for item in db.query(WorkItem).filter(WorkItem.status == "running").all():
+                prior_recoveries = (
+                    db.query(ExecutionRun)
+                    .filter(
+                        ExecutionRun.work_item_id == item.id,
+                        ExecutionRun.status == "interrupted",
+                        ExecutionRun.error == "工作台服务重启",
+                    )
+                    .count()
+                )
+                if prior_recoveries >= 2:
+                    item.status = "blocked"
+                    item.error = "工作台连续恢复失败，已暂停自动重试，请人工检查后再启动。"
+                    item.next_prompt = "请检查工作台服务和当前 Pi 会话，确认环境稳定后再使用重试或新会话重启。"
+                    add_event(db, item.id, "recovery_blocked", "工作台连续恢复失败，已暂停自动派发", {"attempts": prior_recoveries})
+                    continue
                 item.status = "queued"
                 item.next_prompt = "工作台服务曾重启，请检查当前工作区后继续任务。"
             db.commit()
@@ -900,8 +1634,23 @@ class WorkbenchScheduler:
                 self._dispatch()
             except Exception:
                 logger.exception("Workbench scheduler failed")
+            if time.time() >= self._archive_sweep_at:
+                self._archive_sweep_at = time.time() + 86400
+                try:
+                    self._archive_sweep()
+                except Exception:
+                    logger.exception("Work package archive sweep failed")
             if self.stop_event.wait(delay):
                 break
+
+    def _archive_sweep(self) -> None:
+        db = SessionLocal()
+        try:
+            archived = archive_stale_work_packages(db)
+            if archived:
+                logger.info("工作包证据归档完成: {} 个包压缩为 evidence.tar.gz", archived)
+        finally:
+            db.close()
 
     def _dispatch(self) -> None:
         db = SessionLocal()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import fcntl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -16,9 +17,41 @@ from services.workbench_service import cleanup_review_images
 from settings import BASE_DIR
 
 
+_BACKEND_LOCK_PATH = BASE_DIR / ".pids" / "backend.lock"
+_backend_lock_handle = None
+
+
+def _acquire_backend_lock() -> bool:
+    """Keep failed duplicate uvicorn instances from running task recovery."""
+    global _backend_lock_handle
+    _BACKEND_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    handle = _BACKEND_LOCK_PATH.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return False
+    _backend_lock_handle = handle
+    return True
+
+
+def _release_backend_lock() -> None:
+    global _backend_lock_handle
+    if _backend_lock_handle is None:
+        return
+    fcntl.flock(_backend_lock_handle.fileno(), fcntl.LOCK_UN)
+    _backend_lock_handle.close()
+    _backend_lock_handle = None
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # Schema upgrades are required for every serving process, even if another one owns task scheduling.
     init_db()
+    if not _acquire_backend_lock():
+        logger.warning("Agent Monitor 已有其他实例运行，本实例跳过工作台调度器")
+        yield
+        return
     db = SessionLocal()
     try:
         cleanup_review_images(db)
@@ -32,6 +65,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
     if scheduler_enabled:
         scheduler.stop()
+    _release_backend_lock()
 
 
 app = FastAPI(title="WeChat Agent Monitor", version="0.1.0", lifespan=lifespan)

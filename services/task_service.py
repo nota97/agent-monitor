@@ -23,7 +23,12 @@ from services.state_service import get_agent_session, get_work_dir, set_agent_se
 _counter = count(1)
 _running_processes: dict[str, subprocess.Popen[str]] = {}
 TASK_TIMEOUT_SECONDS = 60 * 60
-COMMON_BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]
+COMMON_BIN_DIRS = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    str(Path.home() / ".local" / "bin"),
+    "/Applications/ChatGPT.app/Contents/Resources",
+]
 
 
 def _new_task_id() -> str:
