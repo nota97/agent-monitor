@@ -1,13 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { commandConfirmationReason, investigationMutationReason, writeConfirmationReason } from "./workbench-gate-policy.mjs";
+import { WORK_MODE_ENV, WORKBENCH_MODE_ENTRY, WORKBENCH_MODE_NOTIFICATION } from "./workbench-contract.mjs";
 
 const protectedTools = new Set(["resolve_redmine_issue", "resolve_redmine_issues", "log_redmine_time"]);
-const WORKBENCH_MODE_ENTRY = "gali-workbench-mode/v1";
-const WORKBENCH_MODE_NOTIFICATION = "[workbench-mode] change";
 
 export default function workbenchGate(pi: ExtensionAPI) {
-	let mode = process.env.GALI_WORK_MODE || "change";
+	let mode = process.env[WORK_MODE_ENV] || "change";
 	pi.registerCommand("workbench-reload", {
 		description: "重新加载工作台扩展、Skill、Prompt 和上下文文件",
 		handler: async (_args, ctx) => {

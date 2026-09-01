@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "description": "工作台 ↔ Pi 双端硬编码契约的唯一事实源。消费方：本仓库 services/*.py 与 extensions/workbench-gate.ts（运行时读取本文件），以及 Pi 全局扩展 ~/.pi/agent/extensions/gali-workflow.ts（字面量硬编码）。修改任何条目后必须运行 tests/test_workbench_contract.py 校验双端一致。",
+  "env": {
+    "workbench_flag": "GALI_WORKBENCH",
+    "work_item_id": "GALI_WORK_ITEM_ID",
+    "work_mode": "GALI_WORK_MODE",
+    "project_root": "GALI_PROJECT_ROOT",
+    "work_package": "GALI_WORK_PACKAGE",
+    "work_package_candidate": "GALI_WORK_PACKAGE_CANDIDATE",
+    "review_owner": "GALI_REVIEW_OWNER"
+  },
+  "reserved_env_keys": ["review_owner"],
+  "modes": ["investigate", "change", "delivery"],
+  "session_entries": {
+    "workbench_mode": "gali-workbench-mode/v1"
+  },
+  "notifications": {
+    "mode_change": "[workbench-mode] change",
+    "fuyun_prefixes": [
+      "[Fuyun 写入完成]",
+      "[Fuyun 写入待回读]",
+      "[Fuyun 创建完成]",
+      "[Fuyun 创建待回读]",
+      "[Fuyun 回读通过]",
+      "[Fuyun 回读未通过]",
+      "[Fuyun 业务执行"
+    ]
+  },
+  "work_package": {
+    "root_dir": "work",
+    "evidence_dir": "evidence",
+    "redmine_prefix": "RM-",
+    "local_prefix": "WB-",
+    "report_file": "完成报告.md",
+    "delivery_files": ["开发切片.md", "验证记录.md", "复核记录.md"]
+  },
+  "fuyun_audit_markers": ["FUYUN_TARGET", "FUYUN_SNAPSHOT", "FUYUN_ROLLBACK", "FUYUN_VERIFY_TARGET"],
+  "review_scope_prefix": "WB-"
+}

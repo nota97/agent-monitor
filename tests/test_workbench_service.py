@@ -1068,7 +1068,7 @@ def test_requeued_review_reuses_same_session_knowledge_recall(tmp_path, monkeypa
         def start(self):
             pass
 
-    def reuse_recall(item, project, previous):
+    def reuse_recall(item, project, previous, excluded_paths=None):
         calls.append(previous)
         return {"query_terms": previous["query_terms"], "knowledge_version": "v1", "sources": previous["sources"], "reused": True}
 
@@ -1323,6 +1323,170 @@ def test_pi_completion_reads_knowledge_recall_from_work_package_report(tmp_path,
     assert event.message == "已记录知识召回复盘"
     assert payload["hit_ids"] == ["K1", "K2"]
     assert payload["miss_ids"] == ["K3"]
+
+
+def test_pi_completion_requests_recall_report_once_then_merges_addendum(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Recall Gate", repo_path=str(tmp_path))
+    db.add(project)
+    db.commit()
+    item = WorkItem(id="item-recall-gate", project_id=project.id, title="召回补报", status="running", mode="investigate")
+    run = ExecutionRun(id="run-recall-gate", work_item_id=item.id, session_id="session-recall-gate", prompt="do it")
+    db.add_all([item, run])
+    db.flush()
+    add_event(
+        db,
+        item.id,
+        "knowledge_recall",
+        "已记录知识召回：1 条来源",
+        {"run_id": run.id, "sources": [{"id": "K1", "path": "wiki/demo/表单保存.md"}]},
+    )
+    db.commit()
+    item_id = item.id
+    run_id = run.id
+    session_id = run.session_id
+    runtime_project = Project(id=project.id, name=project.name, repo_path=str(tmp_path))
+    db.close()
+
+    runtime = pi_workbench_service.PiRuntime(item_id, run_id, runtime_project, session_id, "do it", "investigate")
+    runtime.final_text = "改动摘要：只读排查结论，但漏写复盘段落。"
+    sent = []
+    runtime.send = lambda payload: sent.append(payload)
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
+    with pi_workbench_service._runtime_lock:
+        pi_workbench_service._runtimes[item_id] = runtime
+    try:
+        runtime._complete()
+        first = factory()
+        assert runtime.settled is False
+        assert first.get(WorkItem, item_id).status == "running"
+        assert "知识召回复盘" in sent[0]["message"]
+        assert "K1 wiki/demo/表单保存.md" in sent[0]["message"]
+        assert first.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_report_requested").count() == 1
+
+        runtime.final_text = "## 知识召回复盘\n- 命中：K1，采用了保存规则。"
+        runtime._complete()
+        second = factory()
+        refreshed = second.get(WorkItem, item_id)
+        assert runtime.settled is True
+        assert refreshed.status == "done"
+        assert "改动摘要：只读排查结论" in refreshed.result_summary
+        assert "知识召回复盘" in refreshed.result_summary
+        event = second.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_result").one()
+        payload = json.loads(event.payload)
+        assert payload["status"] == "reported"
+        assert payload["hit_ids"] == ["K1"]
+        assert payload["followup_requested"] is True
+    finally:
+        pi_workbench_service._remove_runtime(item_id)
+
+
+def test_pi_process_exit_after_recall_request_completes_instead_of_failing(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Recall Gate Exit", repo_path=str(tmp_path))
+    db.add(project)
+    db.commit()
+    item = WorkItem(id="item-recall-exit", project_id=project.id, title="补报期间进程退出", status="running", mode="investigate")
+    run = ExecutionRun(id="run-recall-exit", work_item_id=item.id, session_id="session-recall-exit", prompt="do it")
+    db.add_all([item, run])
+    db.flush()
+    add_event(
+        db,
+        item.id,
+        "knowledge_recall",
+        "已记录知识召回：1 条来源",
+        {"run_id": run.id, "sources": [{"id": "K1", "path": "wiki/demo/表单保存.md"}]},
+    )
+    db.commit()
+    item_id = item.id
+    run_id = run.id
+    session_id = run.session_id
+    runtime_project = Project(id=project.id, name=project.name, repo_path=str(tmp_path))
+    db.close()
+
+    runtime = pi_workbench_service.PiRuntime(item_id, run_id, runtime_project, session_id, "do it", "investigate")
+    runtime.final_text = "只读排查结论，漏写复盘段落。"
+    runtime.recall_report_requested = True
+    runtime.final_text_before_recall = runtime.final_text
+
+    class DeadProcess:
+        stdout = iter(())
+        stderr = None
+
+        def poll(self):
+            return 1
+
+    runtime.process = DeadProcess()
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
+    with pi_workbench_service._runtime_lock:
+        pi_workbench_service._runtimes[item_id] = runtime
+
+    runtime._read_stdout()
+
+    db = factory()
+    refreshed = db.get(WorkItem, item_id)
+    assert refreshed.status == "done"
+    assert "只读排查结论" in refreshed.result_summary
+    assert db.get(ExecutionRun, run_id).status == "success"
+    event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_result").one()
+    assert json.loads(event.payload)["status"] == "unreported"
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="failed").count() == 0
+
+
+def test_pi_completion_settles_when_recall_report_request_cannot_be_sent(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Recall Gate Offline", repo_path=str(tmp_path))
+    db.add(project)
+    db.commit()
+    item = WorkItem(id="item-recall-offline", project_id=project.id, title="召回补报离线", status="running", mode="investigate")
+    run = ExecutionRun(id="run-recall-offline", work_item_id=item.id, session_id="session-recall-offline", prompt="do it")
+    db.add_all([item, run])
+    db.flush()
+    add_event(
+        db,
+        item.id,
+        "knowledge_recall",
+        "已记录知识召回：1 条来源",
+        {"run_id": run.id, "sources": [{"id": "K1", "path": "wiki/demo/表单保存.md"}]},
+    )
+    db.commit()
+    item_id = item.id
+    run_id = run.id
+    session_id = run.session_id
+    runtime_project = Project(id=project.id, name=project.name, repo_path=str(tmp_path))
+    db.close()
+
+    runtime = pi_workbench_service.PiRuntime(item_id, run_id, runtime_project, session_id, "do it", "investigate")
+    runtime.final_text = "只读排查结论，漏写复盘段落。"
+
+    def offline_send(payload):
+        raise RuntimeError("Pi 会话当前不在线")
+
+    runtime.send = offline_send
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
+    with pi_workbench_service._runtime_lock:
+        pi_workbench_service._runtimes[item_id] = runtime
+    try:
+        runtime._complete()
+    finally:
+        pi_workbench_service._remove_runtime(item_id)
+
+    db = factory()
+    assert db.get(WorkItem, item_id).status == "done"
+    event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_result").one()
+    assert json.loads(event.payload)["status"] == "unreported"
 
 
 def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch):
@@ -1795,3 +1959,66 @@ def test_knowledge_capture_resumes_completed_pi_session(tmp_path, monkeypatch):
     db = factory()
     kinds = [event.kind for event in db.query(TaskEvent).filter_by(work_item_id=item_id).all()]
     assert kinds == ["knowledge_capture_started", "knowledge_capture_done"]
+
+
+def _knowledge_capture_fixture(factory, tmp_path, suffix):
+    db = factory()
+    project = Project(name=f"Knowledge Exit {suffix}", repo_path=str(tmp_path))
+    item = WorkItem(
+        id=f"item-knowledge-{suffix}",
+        project_id=1,
+        title="沉淀退出码任务",
+        status="done",
+        session_id=f"session-knowledge-{suffix}",
+        result_summary="已完成改动",
+    )
+    db.add_all([project, item])
+    db.commit()
+    item_id = item.id
+    db.close()
+    return item_id
+
+
+def test_knowledge_capture_nonzero_exit_with_output_counts_as_done(tmp_path, monkeypatch):
+    factory = make_session_factory()
+    item_id = _knowledge_capture_fixture(factory, tmp_path, "exit-ok")
+
+    class Result:
+        returncode = 1
+        stdout = "已新增 1 篇 innolight 实例域素材，查重通过。"
+        stderr = ""
+
+    monkeypatch.setattr("services.pi_workbench_service.SessionLocal", factory)
+    monkeypatch.setattr("services.pi_workbench_service._pi_executable", lambda: "pi")
+    monkeypatch.setattr("services.pi_workbench_service.subprocess.run", lambda command, **kwargs: Result())
+    from services.pi_workbench_service import capture_knowledge
+
+    capture_knowledge(item_id)
+
+    db = factory()
+    event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_capture_done").one()
+    assert "退出码 1" in event.message
+    assert "已新增 1 篇" in event.message
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_capture_failed").count() == 0
+
+
+def test_knowledge_capture_nonzero_exit_without_output_is_failed(tmp_path, monkeypatch):
+    factory = make_session_factory()
+    item_id = _knowledge_capture_fixture(factory, tmp_path, "exit-fail")
+
+    class Result:
+        returncode = 2
+        stdout = "  \n"
+        stderr = "session not found"
+
+    monkeypatch.setattr("services.pi_workbench_service.SessionLocal", factory)
+    monkeypatch.setattr("services.pi_workbench_service._pi_executable", lambda: "pi")
+    monkeypatch.setattr("services.pi_workbench_service.subprocess.run", lambda command, **kwargs: Result())
+    from services.pi_workbench_service import capture_knowledge
+
+    capture_knowledge(item_id)
+
+    db = factory()
+    event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_capture_failed").one()
+    assert "session not found" in event.message
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_capture_done").count() == 0

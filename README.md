@@ -16,7 +16,7 @@
 - 权限或信息不足时暂停并等待处理
 - 查看完成摘要、嵌套源码仓库的 Git 基线/Diff、当前工作包的改动文件名和执行记录
 - 任务启动前生成跨层验收矩阵，并在任务详情中查看矩阵状态
-- 仅从知识库 `wiki/` 召回已编译内容，并记录来源与完成报告中的命中反馈
+- 仅从知识库 `wiki/` 召回已编译内容，并记录来源与完成报告中的命中反馈；项目目录名与 vault 域名不同名时读取知识库 `scripts/domain-overrides.json` 做映射（与 vault 的 cross-domain-recall 共用一份）；Pi 完成报告缺少 `## 知识召回复盘` 段落时，工作台在完成前追问一次要求补报，补发段落会并入结果摘要
 - 复核驳回后携带反馈继续同一任务
 - 复核通过后可选择提交并推送代码、将 Redmine 工单更新为已解决并登记工时，或仅完成工作台任务
 
@@ -27,7 +27,7 @@
 
 ### 工作台 ↔ Pi 接口契约
 
-契约分布在两个代码库：仓库内 `extensions/workbench-gate.ts` + `extensions/workbench-gate-policy.mjs`（工作台派驻会话的门禁）与 Pi 全局 `~/.pi/agent/extensions/gali-workflow.ts`（执行安全门禁）。**下列环境变量名、entry 类型、通知文本和文件名在双端硬编码，修改任一侧必须同步另一侧。**
+契约分布在两个代码库：仓库内 `extensions/workbench-gate.ts` + `extensions/workbench-gate-policy.mjs`（工作台派驻会话的门禁）与 Pi 全局 `~/.pi/agent/extensions/gali-workflow.ts`（执行安全门禁）。**双端共用的环境变量名、entry 类型、通知文本和文件名收敛在 `contracts/workbench-contract.json`（唯一事实源）**：本仓库的 Python 与扩展在运行时读取该文件（扩展经 `extensions/workbench-contract.mjs`，路径由 `GALI_CONTRACT_PATH` 注入）；gali-workflow.ts 仍是字面量硬编码，`tests/test_workbench_contract.py` 对其源码做逐字面量校验并反向禁止本仓库出现契约字面量。修改契约任何条目后必须跑该测试并同步 Pi 侧措辞。
 
 启动方式：`pi rpc --session-id <id> --extension extensions/workbench-gate.ts --approve`，工作目录为项目根，并注入以下环境变量（设置方均为 `services/pi_workbench_service.py`）：
 

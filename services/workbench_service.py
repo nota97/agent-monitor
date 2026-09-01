@@ -16,6 +16,7 @@ from uuid import uuid4
 from sqlalchemy import case, desc, or_
 from sqlalchemy.orm import Session
 
+from contracts import CONTRACT
 from logger import logger
 
 from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
@@ -26,6 +27,12 @@ from settings import BASE_DIR, get_settings
 
 
 ACTIVE_PROJECT_STATUSES = {"running", "blocked", "review", "sync_failed"}
+_WP_CONTRACT = CONTRACT["work_package"]
+_WORK_DIR = _WP_CONTRACT["root_dir"]
+_EVIDENCE_DIR = _WP_CONTRACT["evidence_dir"]
+_RM_PREFIX = _WP_CONTRACT["redmine_prefix"]
+_WB_PREFIX = _WP_CONTRACT["local_prefix"]
+_REPORT_FILE = _WP_CONTRACT["report_file"]
 REVIEW_IMAGE_DIR = BASE_DIR / "data" / "review-images"
 NEW_DEV_PROJECT_COMMAND = Path("/Users/gali/bin/new-dev-project")
 NEW_DEV_PROJECT_ROOT = Path("/Users/gali/JobProjects")
@@ -98,13 +105,13 @@ def archive_stale_work_packages(db: Session, current: datetime | None = None) ->
         )
         if active_sibling is not None:
             continue
-        evidence_dir = Path(path_str) / "evidence"
-        target = Path(path_str) / "evidence.tar.gz"
+        evidence_dir = Path(path_str) / _EVIDENCE_DIR
+        target = Path(path_str) / f"{_EVIDENCE_DIR}.tar.gz"
         if not evidence_dir.is_dir() or target.exists():
             continue
         try:
             with tarfile.open(target, "x:gz") as tar:
-                tar.add(evidence_dir, arcname="evidence")
+                tar.add(evidence_dir, arcname=_EVIDENCE_DIR)
             with tarfile.open(target, "r:gz") as tar:
                 if not tar.getnames():
                     raise RuntimeError("归档内容为空")
@@ -178,9 +185,9 @@ def work_package_path(item: WorkItem, project: Project) -> Path | None:
         return None
     root = Path(project.repo_path).resolve()
     package = Path(item.work_package_path).resolve()
-    work_root = root / "work"
+    work_root = root / _WORK_DIR
     if not package.is_relative_to(work_root):
-        raise ValueError("任务工作包不在项目 work/ 目录内")
+        raise ValueError(f"任务工作包不在项目 {_WORK_DIR}/ 目录内")
     return package
 
 
@@ -189,8 +196,8 @@ def proposed_work_package_path(item: WorkItem, project: Project) -> Path:
     if package is not None:
         return package
     mode = work_item_mode(item)
-    prefix = f"RM-{item.external_id}" if mode == "delivery" and item.external_id else f"WB-{item.id}"
-    return Path(project.repo_path).resolve() / "work" / f"{prefix}-{_safe_work_package_segment(item.title)}"
+    prefix = f"{_RM_PREFIX}{item.external_id}" if mode == "delivery" and item.external_id else f"{_WB_PREFIX}{item.id}"
+    return Path(project.repo_path).resolve() / _WORK_DIR / f"{prefix}-{_safe_work_package_segment(item.title)}"
 
 
 def ensure_work_package(db: Session, item: WorkItem, project: Project) -> Path | None:
@@ -205,12 +212,13 @@ def ensure_work_package(db: Session, item: WorkItem, project: Project) -> Path |
         add_event(db, item.id, "work_package_created", "工作台已创建任务工作包", {"path": str(package)})
 
     package.mkdir(parents=True, exist_ok=True)
-    (package / "evidence").mkdir(exist_ok=True)
+    (package / _EVIDENCE_DIR).mkdir(exist_ok=True)
     if mode == "delivery":
+        slice_name, verify_name, review_name = _WP_CONTRACT["delivery_files"]
         templates = {
-            "开发切片.md": f"# 开发切片\n\n- 工作台任务：{item.id}\n- 来源：{'Redmine #' + str(item.external_id) if item.external_id else '本地正式交付'}\n- 待 Pi 补充需求点、改动点和验证方式。\n",
-            "验证记录.md": f"# 验证记录\n\n- 工作台任务：{item.id}\n- 待 Pi 记录可重复的验证信号与结果。\n",
-            "复核记录.md": f"# 复核记录\n\n- 工作台任务：{item.id}\n- 待 Pi 按 Standards 与 Spec 双轴记录复核结论。\n",
+            slice_name: f"# 开发切片\n\n- 工作台任务：{item.id}\n- 来源：{'Redmine #' + str(item.external_id) if item.external_id else '本地正式交付'}\n- 待 Pi 补充需求点、改动点和验证方式。\n",
+            verify_name: f"# 验证记录\n\n- 工作台任务：{item.id}\n- 待 Pi 记录可重复的验证信号与结果。\n",
+            review_name: f"# 复核记录\n\n- 工作台任务：{item.id}\n- 待 Pi 按 Standards 与 Spec 双轴记录复核结论。\n",
         }
         for name, content in templates.items():
             path = package / name
@@ -648,8 +656,8 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
     mode = work_item_mode(item)
     mode_guidance = {
         "investigate": "本轮为探索排查：只读定位、复现和验证，不得修改项目文件、数据库或 Fuyun 配置；fuyun_get 等取证输出保存到 /tmp。确需实施修改时，直接执行目标写操作，门禁会弹出「升级为普通变更」确认并自动初始化工作包——不要用 ask_workbench 请求升级或分配工作包，阻塞回复不会改变任务模式。",
-        "change": f"本轮为普通变更：工作台负责 Git 基线和人工复核；不要求工作包三件套。涉及 Fuyun 写入时，证据必须写入 {package}/evidence/。",
-        "delivery": f"本轮为正式交付：工作台已初始化 {package} 及开发切片、验证记录、复核记录；完成前补齐三件套和 Fuyun 审计。",
+        "change": f"本轮为普通变更：工作台负责 Git 基线和人工复核；不要求工作包三件套。涉及 Fuyun 写入时，证据必须写入 {package}/{_EVIDENCE_DIR}/。",
+        "delivery": f"本轮为正式交付：工作台已初始化 {package} 及{'、'.join(Path(name).stem for name in _WP_CONTRACT['delivery_files'])}；完成前补齐三件套和 Fuyun 审计。",
     }[mode]
     diagnostic_source = " ".join(filter(None, [item.title, item.description, item.prompt]))
     if mode in ("change", "delivery") and DIAGNOSTIC_WORDING_RE.search(diagnostic_source):
@@ -726,7 +734,7 @@ Mac 项目目录：{project.repo_path}
 def _work_package_report_text(item: WorkItem) -> str | None:
     if not item.work_package_path:
         return None
-    report_path = Path(item.work_package_path) / "完成报告.md"
+    report_path = Path(item.work_package_path) / _REPORT_FILE
     try:
         if report_path.is_file():
             return report_path.read_text(encoding="utf-8")
@@ -736,7 +744,7 @@ def _work_package_report_text(item: WorkItem) -> str | None:
 
 
 def extract_fuyun_change_summary_for_item(item: WorkItem) -> str | None:
-    # 完成报告.md 是「浮云平台变更」段落的权威载体（执行要求写在文件里）；
+    # 工作包完成报告文件是「浮云平台变更」段落的权威载体（执行要求写在文件里）；
     # 最终消息可能只是浓缩指针（RM-218650 实证），先读文件、再回退消息。
     report = _work_package_report_text(item)
     if report:
