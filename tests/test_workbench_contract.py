@@ -43,8 +43,12 @@ def test_contract_shape():
         "work_package",
         "work_package_candidate",
         "review_owner",
+        "workbench_api",
+        "work_run_id",
+        "knowledge_actor",
     }
     assert set(CONTRACT["reserved_env_keys"]) <= set(CONTRACT["env"])
+    assert set(CONTRACT["gate_env_keys"]) <= set(CONTRACT["env"])
     assert CONTRACT["modes"] == ["investigate", "change", "delivery"]
     assert len(CONTRACT["work_package"]["delivery_files"]) == 3
     assert len(CONTRACT["fuyun_audit_markers"]) == 4
@@ -55,8 +59,10 @@ def test_gali_workflow_source_contains_all_contract_literals():
         pytest.fail(f"未找到 Pi 全局扩展：{GALI_WORKFLOW_TS}（可用环境变量 GALI_WORKFLOW_TS 指定路径）")
     source = GALI_WORKFLOW_TS.read_text(encoding="utf-8")
     # reserved_env_keys 由工作台设置但 Pi 侧尚无消费方（如 GALI_REVIEW_OWNER），不要求出现在 Pi 源码里；
+    # gate_env_keys 只被本仓库 extensions/workbench-gate.ts 消费（经 workbench-contract.mjs 取值），同样不要求出现在 gali-workflow.ts；
     # 其余环境变量要求以 process.env.<NAME> 消费形态出现，排除注释里顺带提及的误通过
-    consumed_env = [value for key, value in CONTRACT["env"].items() if key not in CONTRACT["reserved_env_keys"]]
+    exempt_keys = set(CONTRACT["reserved_env_keys"]) | set(CONTRACT["gate_env_keys"])
+    consumed_env = [value for key, value in CONTRACT["env"].items() if key not in exempt_keys]
     literals = [
         *[f"process.env.{name}" for name in consumed_env],
         CONTRACT["session_entries"]["workbench_mode"],

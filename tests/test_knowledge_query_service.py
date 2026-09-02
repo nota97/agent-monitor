@@ -1,0 +1,200 @@
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from database.session import Base
+from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
+from schemas import KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeSearchRequest
+from services.knowledge_query_service import read_knowledge, search_knowledge
+
+
+def _settings(root):
+    return lambda: SimpleNamespace(workbench=SimpleNamespace(knowledge_base_path=str(root)))
+
+
+def test_search_is_question_driven_and_prefers_entity_pages(tmp_path, monkeypatch):
+    root = tmp_path / "GALIXXX"
+    domain = root / "wiki" / "demo"
+    domain.mkdir(parents=True)
+    (domain / "_index.md").write_text("# 表单目录\nbeforeSave 规则导航。", encoding="utf-8")
+    (domain / "表单保存.md").write_text("# 保存回调\nbeforeSave 异步回调必须 callback.call(this)。", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+
+    result = search_knowledge(Project(name="Demo", repo_path=str(tmp_path / "demo")), "beforeSave 异步回调如何保持 this 上下文？")
+
+    assert result["question"].startswith("beforeSave")
+    assert result["sources"][0]["path"] == "wiki/demo/表单保存.md"
+    assert "beforesave" in result["sources"][0]["match_reason"]
+
+
+def test_search_uses_domain_override_and_never_reads_raw(tmp_path, monkeypatch):
+    root = tmp_path / "GALIXXX"
+    (root / "wiki" / "基恩士").mkdir(parents=True)
+    (root / "wiki" / "基恩士" / "规则.md").write_text("# 规则\n对象编码 ACT9001 需要回读。", encoding="utf-8")
+    (root / "raw" / "基恩士").mkdir(parents=True)
+    (root / "raw" / "基恩士" / "泄露.md").write_text("ACT9001 泄露内容", encoding="utf-8")
+    (root / "scripts").mkdir()
+    (root / "scripts" / "domain-overrides.json").write_text('{"keyence": "基恩士"}', encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+
+    result = search_knowledge(Project(name="Keyence", repo_path=str(tmp_path / "keyence")), "ACT9001 的规则是什么？")
+
+    assert result["search_roots"] == ["wiki/基恩士"]
+    assert [source["path"] for source in result["sources"]] == ["wiki/基恩士/规则.md"]
+
+
+def test_read_requires_wiki_path_and_supports_section(tmp_path, monkeypatch):
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "规则.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 规则\n总览\n## 保存\n保存正文\n## 删除\n删除正文", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+
+    result = read_knowledge("wiki/demo/规则.md", "保存")
+
+    assert result["content"] == "## 保存\n保存正文\n"
+    with pytest.raises(ValueError, match="wiki"):
+        read_knowledge("raw/demo/规则.md")
+
+
+def test_read_section_keeps_subsections(tmp_path, monkeypatch):
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "规则.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 规则\n## 保存\n保存正文\n### 异步细节\n细节正文\n## 删除\n删除正文", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+
+    result = read_knowledge("wiki/demo/规则.md", "保存")
+
+    assert result["content"] == "## 保存\n保存正文\n### 异步细节\n细节正文\n"
+
+
+def test_search_reports_truncated_roots(tmp_path, monkeypatch):
+    root = tmp_path / "GALIXXX"
+    domain = root / "wiki" / "demo"
+    domain.mkdir(parents=True)
+    (domain / "a-规则.md").write_text("# 规则\nbeforeSave 回调约束。", encoding="utf-8")
+    (domain / "b-规则.md").write_text("# 规则\nbeforeSave 回调约束。", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    monkeypatch.setattr("services.knowledge_query_service._MAX_FILES_PER_ROOT", 1)
+
+    result = search_knowledge(Project(name="Demo", repo_path=str(tmp_path / "demo")), "beforeSave 回调怎么写？")
+
+    assert result["truncated_roots"] == ["wiki/demo"]
+    assert [source["path"] for source in result["sources"]] == ["wiki/demo/a-规则.md"]
+
+
+def test_query_read_and_adopt_are_recorded_on_the_work_item(tmp_path, monkeypatch):
+    from api.workbench import adopt_item_knowledge, read_item_knowledge, search_item_knowledge
+
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "保存.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 保存规则\nbeforeSave 必须绑定 callback。", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    session = sessionmaker(bind=create_engine("sqlite:///:memory:"))()
+    Base.metadata.create_all(session.bind)
+    project = Project(name="Demo", repo_path=str(tmp_path / "demo"))
+    item = WorkItem(id="item-query", project_id=1, title="保存回调")
+    run = ExecutionRun(id="run-query", work_item_id=item.id, session_id="session-query", prompt="do it")
+    session.add_all([project, item, run])
+    session.commit()
+
+    search = search_item_knowledge(item.id, KnowledgeSearchRequest(question="beforeSave 回调如何绑定？", run_id=run.id), session)
+    read = read_item_knowledge(item.id, KnowledgeReadRequest(path=search["sources"][0]["path"], run_id=run.id), session)
+    adopted = adopt_item_knowledge(item.id, KnowledgeAdoptRequest(path=read["path"], reason="采用保存回调约束", run_id=run.id), session)
+
+    assert adopted == {"success": True}
+    assert [event.kind for event in session.query(TaskEvent).filter_by(work_item_id=item.id).all()] == [
+        "knowledge_query", "knowledge_read", "knowledge_adopted"
+    ]
+
+
+def _session_with_item(item_id, repo_path):
+    session = sessionmaker(bind=create_engine("sqlite:///:memory:"))()
+    Base.metadata.create_all(session.bind)
+    session.add_all([Project(name="Demo", repo_path=str(repo_path)), WorkItem(id=item_id, project_id=1, title="任务")])
+    session.commit()
+    return session
+
+
+def test_adopt_requires_main_read_not_scout_read(tmp_path, monkeypatch):
+    from api.workbench import adopt_item_knowledge, read_item_knowledge
+    from fastapi import HTTPException
+
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "保存.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 保存规则\n正文", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    session = _session_with_item("item-actor", tmp_path / "demo")
+
+    read_item_knowledge("item-actor", KnowledgeReadRequest(path="wiki/demo/保存.md", actor="scout"), session)
+    with pytest.raises(HTTPException) as exc:
+        adopt_item_knowledge("item-actor", KnowledgeAdoptRequest(path="wiki/demo/保存.md", reason="采用约束"), session)
+    assert "探查" in exc.value.detail
+
+    read_item_knowledge("item-actor", KnowledgeReadRequest(path="wiki/demo/保存.md"), session)
+    adopted = adopt_item_knowledge("item-actor", KnowledgeAdoptRequest(path="wiki/demo/保存.md", reason="采用约束"), session)
+    assert adopted == {"success": True}
+
+
+def test_scout_report_requires_scout_read_evidence(tmp_path, monkeypatch):
+    from api.workbench import read_item_knowledge, report_item_knowledge_scout
+    from fastapi import HTTPException
+    from schemas import KnowledgeScoutEvidence, KnowledgeScoutReport
+
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "规则.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 规则\n正文", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    session = _session_with_item("item-scout", tmp_path / "demo")
+
+    report = KnowledgeScoutReport(
+        question="保存有什么坑？",
+        status="ok",
+        conclusion="必须绑定 callback",
+        evidence=[KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="支撑点")],
+    )
+    with pytest.raises(HTTPException) as exc:
+        report_item_knowledge_scout("item-scout", report, session)
+    assert "未经探查读取" in exc.value.detail
+
+    read_item_knowledge("item-scout", KnowledgeReadRequest(path="wiki/demo/规则.md", actor="scout"), session)
+    assert report_item_knowledge_scout("item-scout", report, session) == {"success": True}
+    kinds = [event.kind for event in session.query(TaskEvent).filter_by(work_item_id="item-scout").all()]
+    assert "knowledge_scout" in kinds
+
+
+def test_scout_negative_conclusion_requires_searched_scope(tmp_path):
+    from api.workbench import report_item_knowledge_scout
+    from fastapi import HTTPException
+    from schemas import KnowledgeScoutReport
+
+    session = _session_with_item("item-neg", tmp_path / "demo")
+
+    empty = KnowledgeScoutReport(question="有相关知识吗？", status="ok", not_found=True)
+    with pytest.raises(HTTPException) as exc:
+        report_item_knowledge_scout("item-neg", empty, session)
+    assert "查证范围" in exc.value.detail
+
+    listed = KnowledgeScoutReport(
+        question="有相关知识吗？", status="ok", not_found=True,
+        searched=["wiki/demo/_index.md", "关键词 beforeSave"],
+    )
+    assert report_item_knowledge_scout("item-neg", listed, session) == {"success": True}
+
+
+def test_scout_failure_status_is_recorded_without_validation(tmp_path):
+    from api.workbench import report_item_knowledge_scout
+    from schemas import KnowledgeScoutReport
+
+    session = _session_with_item("item-fail", tmp_path / "demo")
+
+    failed = KnowledgeScoutReport(question="超时的问题", status="timeout", duration_ms=360000)
+    assert report_item_knowledge_scout("item-fail", failed, session) == {"success": True}
+    event = session.query(TaskEvent).filter_by(work_item_id="item-fail", kind="knowledge_scout").one()
+    assert "timeout" in event.message

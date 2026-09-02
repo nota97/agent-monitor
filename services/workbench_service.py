@@ -22,7 +22,6 @@ from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
 from schemas import ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
 from services.redmine_service import resolve_issue
-from services.knowledge_recall_service import recall_prompt
 from settings import BASE_DIR, get_settings
 
 
@@ -640,7 +639,7 @@ DIAGNOSTIC_WORDING_RE = re.compile(r"排查|为什么|为何|什么原因|是否
 CLONE_WORDING_RE = re.compile(r"定制|克隆|照搬|仿照|(?:页面|模块|表单|列表|菜单)[^，。\n]{0,8}复制|复制[^，。\n]{0,8}(?:页面|模块|表单|列表|菜单)")
 
 
-def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | None = None, knowledge_recall: dict | None = None) -> str:
+def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | None = None) -> str:
     source = f"Redmine 工单 #{item.external_id}" if item.external_id else "本地任务"
     if item.external_id:
         task_context = f"Redmine 工单描述：\n{item.description or '无'}"
@@ -651,7 +650,13 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
     continuation = f"\n\n复核补充要求：\n{item.next_prompt}" if item.next_prompt else ""
     escalation_context = f"\n\n只读协助诊断结论：\n{codex_escalation}" if codex_escalation else ""
     acceptance_context = acceptance_matrix_prompt(item)
-    knowledge_context = recall_prompt(knowledge_recall or {"sources": []})
+    knowledge_context = (
+        "知识库：工作台不会预先注入或代替你匹配知识页。涉及客户实例或平台知识时，先遵守 AGENTS.md 的域判断，按三步走："
+        "① 开工前把任务翻译成 1-2 个具体问题交给 `knowledge_scout` 探查（开放性问题——既有约定、已知坑、同类改动先例）；"
+        "② 任务中出现已知实体锚点（表名/编码/接口名）时直接用 `knowledge_search` 查，不必再起探查；"
+        "③ scout 结论或候选片段只是线索，实际采用某页影响结论或实现前，必须自己用 `knowledge_read` 回读原文（探查子代理读过的不算数），再调用 `knowledge_adopt` 记录依据。"
+        "Skill 不在知识查询范围内，仍按原有机制加载。"
+    )
     package = work_package_path(item, project)
     mode = work_item_mode(item)
     mode_guidance = {
@@ -702,12 +707,13 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
 7. 动手前先盘点与改动目标同构或共用的关联对象，完成报告必须包含独立的 `## 同构对象清单` 段落：逐个列出并写「对象 → 改/不改 → 理由」。至少核查这些维度——共用同一元数据的其他国别（国内/台湾/泰国）、成对的正确表/错误表、企业/集团/EDI 同构页面、主表对应的 `_temp` 暂存表、同一字段涉及的列表+表单+导入导出模板。「不改」也必须给判断依据（防共用泄漏），「改」的对象逐个落实后才算完成；确认无同构对象时写 `- 无（说明排查过哪些维度）`。
 8. 完成报告必须包含独立的 `## 浮云平台变更` 段落。仅记录本任务实际写入浮云平台的表单、列表、对象或元数据，写清名称/编码、ID、版本变化和具体属性；Git 代码、测试和 work/ 文件不得写入该段落。没有平台写入时写 `- 无（仅代码改动或只读排查）`。
 9. 并行只读诊断只提供首次复核驳回后的排障证据，不替代也不重复 Pi 自身的 reviewer 流程；收到诊断补充时，将其与当前方案对照后再决定是否调整。
-10. 完成前逐项更新跨层验收矩阵（有工作包时更新 `验收矩阵.md`，否则把矩阵状态写入完成报告）；完成报告末尾增加 `## 知识召回复盘`，按召回 ID 标记命中或未命中并说明实际采用内容。
+10. 完成前逐项更新跨层验收矩阵（有工作包时更新 `验收矩阵.md`，否则把矩阵状态写入完成报告）；使用了知识库时，确保已对实际采用的页调用 `knowledge_adopt`，不要手写召回编号复盘。
 11. Git 只读检查逐条执行并限制输出，不要把 `git diff`、`git status` 等串成长 Bash 命令；工作台已设置 `GIT_OPTIONAL_LOCKS=0`，不得自行覆盖。长命令超时会中断 Git 并可能遗留锁文件。
+12. 工作包文档坚持单一事实源与整段写入：同一信息只在一处写全——`## 同构对象清单`、`## 浮云平台变更` 只在完成报告展开，开发切片与复核记录用一行引用（如「见完成报告 §同构对象清单」）不复述；有工作包时验证明细只写 `{_WP_CONTRACT['delivery_files'][1]}`，完成报告给关键结论加指针（无工作包时仍按第 6 条在报告写全）。每份文档攒齐内容后整段写入，单份文档编辑次数控制在 1-2 次，不要逐小节 edit 反复打磨。
 """
 
 
-def build_rclaude_prompt(item: WorkItem, project: Project, knowledge_recall: dict | None = None) -> str:
+def build_rclaude_prompt(item: WorkItem, project: Project) -> str:
     source = f"Redmine 工单 #{item.external_id}" if item.external_id else "本地任务"
     if item.external_id:
         task_context = f"Redmine 工单描述：\n{item.description or '无'}"
@@ -724,7 +730,7 @@ Mac 项目目录：{project.repo_path}
 任务内容：
 {task_context}
 
-{recall_prompt(knowledge_recall or {'sources': []})}
+知识库不做预置召回；如需知识，请按当前项目 AGENTS.md 自行读取相关域索引和原文。本执行器未接入工作台知识查询轨迹。
 
 这是只读排查任务：只做定位、读取、复现和验证，不修改项目文件、数据库、Fuyun 配置或远端环境；不提交、推送、部署或更新 Redmine。
 完成后直接给出根因、证据、最小改动建议、已执行命令及结果、待人工确认项。若信息不足，明确缺少什么，不要等待工作台交互。
@@ -918,26 +924,33 @@ def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> di
         "updated_at": item.updated_at.isoformat(),
         "blocker": blocker_dict(blocker) if blocker and blocker.status == "pending" else None,
         "review": review_dict(review) if review else None,
-        "knowledge_recall": knowledge_recall_summary(db, item.id),
+        "knowledge_usage": knowledge_usage_summary(db, item.id),
     }
 
 
-def knowledge_recall_summary(db: Session, item_id: str) -> dict | None:
-    events = db.query(TaskEvent).filter(TaskEvent.work_item_id == item_id, TaskEvent.kind.in_(["knowledge_recall", "knowledge_recall_result"])).order_by(TaskEvent.id).all()
+def knowledge_usage_summary(db: Session, item_id: str) -> dict | None:
+    events = db.query(TaskEvent).filter(TaskEvent.work_item_id == item_id, TaskEvent.kind.in_(["knowledge_query", "knowledge_read", "knowledge_adopted", "knowledge_scout"])).order_by(TaskEvent.id).all()
     if not events:
         return None
-    recalled = None
-    result = None
+    scouts: list[dict] = []
+    queries: list[dict] = []
+    reads: list[dict] = []
+    adopted: list[dict] = []
     for event in events:
         try:
             payload = json.loads(event.payload or "{}")
         except json.JSONDecodeError:
             payload = {}
-        if event.kind == "knowledge_recall":
-            recalled = payload
+        entry = {"at": event.created_at.isoformat(), **payload}
+        if event.kind == "knowledge_scout":
+            scouts.append(entry)
+        elif event.kind == "knowledge_query":
+            queries.append(entry)
+        elif event.kind == "knowledge_read":
+            reads.append(entry)
         else:
-            result = payload
-    return {"recalled": recalled, "result": result}
+            adopted.append(entry)
+    return {"scouts": scouts, "queries": queries, "reads": reads, "adopted": adopted}
 
 
 def item_attachments(item: WorkItem) -> list[dict]:

@@ -17,9 +17,8 @@ from sqlalchemy import desc, update
 from contracts import CONTRACT, CONTRACT_PATH
 from database.session import SessionLocal
 from logger import logger
-from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
+from models.workbench import Blocker, ExecutionRun, Project, Review, WorkItem
 from services.codex_scout_service import review_escalation_label, run_review_escalation as run_codex_escalation_diagnosis
-from services.knowledge_recall_service import recall_knowledge, recall_report, refuted_paths
 from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, archive_stale_work_packages, backfill_acceptance_matrix, build_rclaude_prompt, build_task_prompt, ensure_work_package, new_id, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
 from settings import BASE_DIR, get_settings
 
@@ -158,70 +157,6 @@ def _gateway_warning(errors: list[str]) -> str:
     count = len(errors)
     detail = errors[-1].replace("\n", " ")[:500]
     return f"本轮曾发生 {count} 次 Pi 网关连接失败，后续已继续执行；最近一次：{detail}"
-
-
-def _recall_for_run(db, item_id: str, run_id: str) -> dict | None:
-    events = (
-        db.query(TaskEvent)
-        .filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "knowledge_recall")
-        .order_by(desc(TaskEvent.id))
-        .all()
-    )
-    for event in events:
-        try:
-            payload = json.loads(event.payload or "{}")
-        except json.JSONDecodeError:
-            continue
-        if payload.get("run_id") == run_id:
-            return payload
-    return None
-
-
-def _refuted_recall_paths(db, item_id: str) -> set[str]:
-    events = (
-        db.query(TaskEvent)
-        .filter(TaskEvent.work_item_id == item_id, TaskEvent.kind.in_(("knowledge_recall", "knowledge_recall_result")))
-        .order_by(TaskEvent.id)
-        .all()
-    )
-    pairs: list[tuple[str, dict]] = []
-    for event in events:
-        try:
-            pairs.append((event.kind, json.loads(event.payload or "{}")))
-        except json.JSONDecodeError:
-            continue
-    return refuted_paths(pairs)
-
-
-def _latest_recall_for_session(db, item_id: str, session_id: str) -> dict | None:
-    events = (
-        db.query(TaskEvent)
-        .filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "knowledge_recall")
-        .order_by(desc(TaskEvent.id))
-        .all()
-    )
-    for event in events:
-        try:
-            payload = json.loads(event.payload or "{}")
-        except json.JSONDecodeError:
-            continue
-        if payload.get("session_id") == session_id:
-            return payload
-    return None
-
-
-def _knowledge_recall_message(recall: dict) -> str:
-    action = "已沿用上一轮" if recall.get("reused") else "已记录"
-    return f"{action}知识召回：{len(recall.get('sources', []))} 条来源"
-
-
-def _knowledge_recall_report_text(item: WorkItem, project: Project, final_text: str) -> str:
-    try:
-        package = work_package_path(item, project)
-        report = (package / _REPORT_FILE).read_text(encoding="utf-8") if package else ""
-    except (OSError, ValueError):
-        report = ""
-    return f"{final_text}\n\n{report}" if report else final_text
 
 
 def _git_read_environment() -> dict[str, str]:
@@ -587,8 +522,6 @@ class PiRuntime:
         self.settled = False
         self.restarting = False
         self.work_package_cleanup_requested = False
-        self.recall_report_requested = False
-        self.final_text_before_recall = ""
         self.review_baseline: dict | None = None
 
     def start(self) -> None:
@@ -613,6 +546,8 @@ class PiRuntime:
                 _CONTRACT_ENV["project_root"]: self.project.repo_path,
                 _CONTRACT_ENV["review_owner"]: "workbench",
                 "GALI_CONTRACT_PATH": str(CONTRACT_PATH),
+                _CONTRACT_ENV["workbench_api"]: f"http://{get_settings().app.host}:{get_settings().app.port}",
+                _CONTRACT_ENV["work_run_id"]: self.run_id,
                 "GIT_OPTIONAL_LOCKS": "0",
             }
         )
@@ -724,9 +659,6 @@ class PiRuntime:
                 if self.settled:
                     break
         finally:
-            if not self.settled and self.recall_report_requested:
-                # 补报复盘环节 Pi 进程退出：主任务已完成，按 unreported 收尾，不把已完成任务记为失败
-                self._complete()
             if not self.settled:
                 code = self.process.poll()
                 self._fail(self.last_error or f"Pi 进程意外退出: {code}")
@@ -804,35 +736,6 @@ class PiRuntime:
         finally:
             db.close()
 
-    def _merged_final_text(self) -> str:
-        # 补报复盘只要求 Pi 增发 `## 知识召回复盘` 段落：默认始终把增补拼回原报告，避免结果摘要被覆盖；
-        # 仅当新文本已整段包含原报告（Pi 重发了完整报告）时直接用新文本，避免重复
-        text = self.final_text or "Pi 已完成执行，请检查变更。"
-        base = self.final_text_before_recall
-        if base and base != text and base not in text:
-            return f"{base}\n\n{text}"
-        return text
-
-    def _request_recall_report(self, db, item: WorkItem, recall: dict) -> bool:
-        preliminary = recall_report(_knowledge_recall_report_text(item, self.project, self._merged_final_text()), recall)
-        if preliminary["status"] != "unreported":
-            return False
-        source_lines = "\n".join(f"- {source.get('id')} {source.get('path', '')}".rstrip() for source in recall["sources"])
-        message = (
-            "完成检查发现完成报告缺少 `## 知识召回复盘` 段落。"
-            "请只补发该段落（不必重复完整报告），按召回 ID 逐项写 `命中：K1 …` 或 `未命中：K2 …`，"
-            f"并说明是否实际采用：\n{source_lines}"
-        )
-        try:
-            self.send({"id": f"recall-report-{uuid4().hex}", "type": "prompt", "message": message})
-        except RuntimeError:
-            return False  # 会话已离线：按 unreported 落账，不阻塞完成
-        self.recall_report_requested = True
-        self.final_text_before_recall = self.final_text
-        add_event(db, item.id, "knowledge_recall_report_requested", "完成报告缺少知识召回复盘，已要求 Pi 补报一次", {"run_id": self.run_id})
-        db.commit()
-        return True
-
     def _upgrade_to_change_mode(self) -> None:
         db = SessionLocal()
         try:
@@ -890,9 +793,6 @@ class PiRuntime:
                 db.commit()
                 self.send({"id": f"work-package-cleanup-{uuid4().hex}", "type": "prompt", "message": message})
                 return
-            recall = _recall_for_run(db, item.id, self.run_id)
-            if recall and recall.get("sources") and not self.recall_report_requested and self._request_recall_report(db, item, recall):
-                return
             self.settled = True
             if self.work_mode == "investigate":
                 stat, changed_files, diff = "只读探索任务，未收集 Git 复核差异。", "", ""
@@ -912,17 +812,8 @@ class PiRuntime:
                     item,
                     run.started_at,
                 )
-            final_text = self._merged_final_text()
+            final_text = self.final_text or "Pi 已完成执行，请检查变更。"
             backfill_acceptance_matrix(db, item, self.project, final_text)
-            if recall:
-                recall_result = recall_report(_knowledge_recall_report_text(item, self.project, final_text), recall)
-                add_event(
-                    db,
-                    item.id,
-                    "knowledge_recall_result",
-                    "已记录知识召回复盘" if recall_result["status"] == "reported" else "完成报告未记录知识召回命中情况",
-                    {"run_id": self.run_id, "followup_requested": self.recall_report_requested, **recall_result},
-                )
             gateway_warning = _gateway_warning(self.gateway_failures)
             if gateway_warning:
                 final_text = f"{gateway_warning}\n\n{final_text}"
@@ -1112,16 +1003,6 @@ class RClaudeRuntime:
                 return
             final_text = self.final_text or "rClaude 已完成远端排查，但未返回文本报告。"
             backfill_acceptance_matrix(db, item, self.project, final_text)
-            recall = _recall_for_run(db, item.id, self.run_id)
-            if recall:
-                recall_result = recall_report(final_text, recall)
-                add_event(
-                    db,
-                    item.id,
-                    "knowledge_recall_result",
-                    "已记录知识召回复盘" if recall_result["status"] == "reported" else "完成报告未记录知识召回命中情况",
-                    {"run_id": self.run_id, **recall_result},
-                )
             run.status = "success"
             run.final_text = final_text
             run.ended_at = now()
@@ -1346,15 +1227,12 @@ def start_work_item(item_id: str) -> None:
         session_id = item.session_id or uuid4().hex
         item.session_id = session_id
         run_id = new_id()
-        previous_recall = _latest_recall_for_session(db, item.id, session_id) if executor == "pi" else None
-        recall = recall_knowledge(item, project, previous_recall, excluded_paths=_refuted_recall_paths(db, item.id))
-        prompt = build_rclaude_prompt(item, project, knowledge_recall=recall) if executor == "rclaude" else build_task_prompt(item, project, knowledge_recall=recall)
+        prompt = build_rclaude_prompt(item, project) if executor == "rclaude" else build_task_prompt(item, project)
         started_at = now()
         run = ExecutionRun(id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=started_at)
         db.add(run)
         baseline = _record_review_baseline(db, item, project) if item.mode != "investigate" else None
         add_event(db, item.id, "started", "rClaude 已领取远端排查任务" if executor == "rclaude" else "Pi 已领取任务并开始执行", {"run_id": run.id, "executor": executor})
-        add_event(db, item.id, "knowledge_recall", _knowledge_recall_message(recall), {"run_id": run.id, "session_id": session_id, **recall})
         db.commit()
         if executor == "rclaude":
             runtime = RClaudeRuntime(item.id, run.id, project, session_id, prompt)
@@ -1534,14 +1412,12 @@ def restart_pi_runtime(item_id: str) -> None:
         package = ensure_work_package(db, item, project)
         prepare_acceptance_matrix(db, item, project)
         run_id = new_id()
-        recall = recall_knowledge(item, project, _latest_recall_for_session(db, item.id, session_id), excluded_paths=_refuted_recall_paths(db, item.id))
-        prompt = build_task_prompt(item, project, knowledge_recall=recall)
+        prompt = build_task_prompt(item, project)
         item.next_prompt = None
         run = ExecutionRun(id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=now())
         db.add(run)
         baseline = _record_review_baseline(db, item, project) if item.mode != "investigate" else None
         add_event(db, item.id, "pi_restarted", "Pi 已安全重启并继续原会话", {"run_id": run.id})
-        add_event(db, item.id, "knowledge_recall", _knowledge_recall_message(recall), {"run_id": run.id, "session_id": session_id, **recall})
         db.commit()
 
         new_runtime = PiRuntime(item.id, run.id, project, session_id, prompt)

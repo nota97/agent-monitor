@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
 from database.session import get_db
-from models.workbench import WorkItem
-from schemas import BlockerResponse, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
+from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
+from schemas import BlockerResponse, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
+from services.knowledge_query_service import read_knowledge, search_knowledge, validate_knowledge_path
 from services.pi_workbench_service import capture_knowledge, refresh_review_report, reload_pi_resources, respond_to_blocker, restart_pi_in_new_session, restart_pi_runtime, retry_failed_item, schedule_codex_escalation, send_work_item_supplement
 from services.redmine_service import RedmineError, fetch_attachment
 from services.workbench_service import (
     approve_review,
+    add_event,
     create_project,
     create_project_from_template,
     create_work_item,
@@ -33,6 +37,25 @@ def require_local_request(request: Request) -> None:
 
 
 router = APIRouter(tags=["workbench"], dependencies=[Depends(require_local_request)])
+
+
+def _knowledge_item(item_id: str, db: Session) -> tuple[WorkItem, Project]:
+    item = db.get(WorkItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    project = db.get(Project, item.project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="任务所属项目不存在")
+    return item, project
+
+
+def _validate_run(item: WorkItem, run_id: str | None, db: Session) -> str | None:
+    if not run_id:
+        return None
+    run = db.get(ExecutionRun, run_id)
+    if run is None or run.work_item_id != item.id:
+        raise HTTPException(status_code=400, detail="运行记录不属于当前任务")
+    return run_id
 
 
 @router.get("/workbench", response_class=HTMLResponse)
@@ -80,6 +103,112 @@ def work_item_detail(item_id: str, db: Session = Depends(get_db)) -> dict:
     data = item_dict(db, item)
     data["events"] = item_events(db, item.id)
     return data
+
+
+@router.post("/api/workbench/items/{item_id}/knowledge/search")
+def search_item_knowledge(item_id: str, payload: KnowledgeSearchRequest, db: Session = Depends(get_db)) -> dict:
+    item, project = _knowledge_item(item_id, db)
+    run_id = _validate_run(item, payload.run_id, db)
+    result = search_knowledge(project, payload.question, payload.domains or None, payload.limit)
+    add_event(
+        db,
+        item.id,
+        "knowledge_query",
+        f"知识查询返回 {len(result['sources'])} 条候选",
+        {"run_id": run_id, "actor": payload.actor, **result},
+    )
+    db.commit()
+    return result
+
+
+@router.post("/api/workbench/items/{item_id}/knowledge/read")
+def read_item_knowledge(item_id: str, payload: KnowledgeReadRequest, db: Session = Depends(get_db)) -> dict:
+    item, _ = _knowledge_item(item_id, db)
+    run_id = _validate_run(item, payload.run_id, db)
+    try:
+        result = read_knowledge(payload.path, payload.section)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    add_event(
+        db,
+        item.id,
+        "knowledge_read",
+        f"已读取知识页：{result['path']}",
+        {"run_id": run_id, "actor": payload.actor, "path": result["path"], "section": payload.section},
+    )
+    db.commit()
+    return result
+
+
+@router.post("/api/workbench/items/{item_id}/knowledge/adopt")
+def adopt_item_knowledge(item_id: str, payload: KnowledgeAdoptRequest, db: Session = Depends(get_db)) -> dict[str, bool]:
+    item, _ = _knowledge_item(item_id, db)
+    run_id = _validate_run(item, payload.run_id, db)
+    try:
+        path = validate_knowledge_path(payload.path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if path not in _knowledge_read_paths(db, item.id, actor="main"):
+        raise HTTPException(status_code=400, detail="只能标记本人已通过 knowledge_read 读取的知识页；探查子代理的读取不算数")
+    add_event(
+        db,
+        item.id,
+        "knowledge_adopted",
+        f"已采用知识页：{path}",
+        {"run_id": run_id, "path": path, "reason": payload.reason},
+    )
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/api/workbench/items/{item_id}/knowledge/scout")
+def report_item_knowledge_scout(item_id: str, payload: KnowledgeScoutReport, db: Session = Depends(get_db)) -> dict[str, bool]:
+    item, _ = _knowledge_item(item_id, db)
+    run_id = _validate_run(item, payload.run_id, db)
+    if payload.status == "ok":
+        if payload.not_found:
+            if not payload.searched:
+                raise HTTPException(status_code=400, detail="负结论必须列出查证范围（searched）")
+        else:
+            if not payload.conclusion.strip():
+                raise HTTPException(status_code=400, detail="结论不能为空")
+            if not payload.evidence:
+                raise HTTPException(status_code=400, detail="结论必须附证据页（evidence）")
+            scout_read = _knowledge_read_paths(db, item.id, actor="scout")
+            for evidence in payload.evidence:
+                try:
+                    evidence_path = validate_knowledge_path(evidence.path)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"证据页无效：{exc}") from exc
+                if evidence_path not in scout_read:
+                    raise HTTPException(status_code=400, detail=f"证据页未经探查读取：{evidence_path}")
+    add_event(
+        db,
+        item.id,
+        "knowledge_scout",
+        f"知识探查[{payload.status}]：{payload.question[:80]}",
+        {"run_id": run_id, **payload.model_dump(exclude={"run_id"})},
+    )
+    db.commit()
+    return {"success": True}
+
+
+def _knowledge_read_paths(db: Session, item_id: str, actor: str) -> set[str]:
+    # 无 actor 的历史事件按 main 计（actor 字段 2026-09-02 起才有）
+    paths: set[str] = set()
+    for event in db.query(TaskEvent).filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "knowledge_read").all():
+        data = _event_payload(event.payload or "")
+        if data.get("path") and data.get("actor", "main") == actor:
+            paths.add(str(data["path"]))
+    return paths
+
+
+def _event_payload(payload: str) -> dict:
+    try:
+        value = json.loads(payload)
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 @router.patch("/api/workbench/items/{item_id}/module")

@@ -16,7 +16,7 @@
 - 权限或信息不足时暂停并等待处理
 - 查看完成摘要、嵌套源码仓库的 Git 基线/Diff、当前工作包的改动文件名和执行记录
 - 任务启动前生成跨层验收矩阵，并在任务详情中查看矩阵状态
-- 仅从知识库 `wiki/` 召回已编译内容，并记录来源与完成报告中的命中反馈；项目目录名与 vault 域名不同名时读取知识库 `scripts/domain-overrides.json` 做映射（与 vault 的 cross-domain-recall 共用一份）；Pi 完成报告缺少 `## 知识召回复盘` 段落时，工作台在完成前追问一次要求补报，补发段落会并入结果摘要
+- 知识库不做任务启动前的静态召回。开放性问题由 Pi 通过 `knowledge_scout` 交给探查子代理（独立 pi 进程，仅持 `knowledge_search`/`knowledge_read` 两工具，6 分钟超时，返回结论+证据页并经工作台校验「证据必须是探查读过的页、负结论必须列查证范围」）；已知实体锚点直接用 `knowledge_search`；采用前 Pi 必须本人 `knowledge_read` 回读（探查读取带 `actor=scout` 标记，不满足 `knowledge_adopt` 校验），再调用 `knowledge_adopt` 记录依据。工作台在任务详情展示探查、查询、已读和已采用轨迹。项目目录名与 vault 域名不同名时仍读取知识库 `scripts/domain-overrides.json` 做默认域映射
 - 复核驳回后携带反馈继续同一任务
 - 复核通过后可选择提交并推送代码、将 Redmine 工单更新为已解决并登记工时，或仅完成工作台任务
 
@@ -40,6 +40,9 @@
 | `GALI_WORK_PACKAGE` | 已分配工作包路径 | 仅 change/delivery 设置；Fuyun 证据落点 |
 | `GALI_WORK_PACKAGE_CANDIDATE` | 预留工作包路径 | 探索任务升级后工作台建目录，该路径即时生效，无需重启会话 |
 | `GALI_REVIEW_OWNER` | `workbench` | 预留，当前无消费方 |
+| `GALI_WORKBENCH_API` | 本机工作台 API 地址 | `knowledge_*` 工具调用后端查询与审计 |
+| `GALI_WORK_RUN_ID` | 当前运行 ID | 关联知识查询、读取和采用事件 |
+| `GALI_KNOWLEDGE_ACTOR` | 仅探查子进程设为 `scout` | workbench-gate 据此给知识事件打 actor 标记；主会话不设置（默认 main） |
 
 探索→变更升级握手：探索会话首次触发修改类操作时，workbench-gate 弹确认；用户同意后写入会话 entry `gali-workbench-mode/v1`（`{mode, changedAt}`，gali-workflow 优先于环境变量读取），发通知 `[workbench-mode] change`，并阻断当次操作提示重试。工作台监听到该通知即持久化 `item.mode=change`、创建工作包、补记 Git 复核基线。
 

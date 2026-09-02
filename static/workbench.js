@@ -243,7 +243,7 @@ async function openItem(itemId, quiet = false) {
       item.error,
       item.result_summary,
       item.acceptance_matrix,
-      item.knowledge_recall,
+      item.knowledge_usage,
       item.blocker?.id,
       item.review?.id,
       item.events?.[0]?.id,
@@ -279,7 +279,7 @@ function detailHtml(item) {
   ${item.supplemental_description ? `<section class="detail-section"><h3>用户补充说明</h3><div class="detail-description">${escapeHtml(item.supplemental_description)}</div></section>` : ""}
   ${item.work_package_path ? `<section class="detail-section"><h3>工作包</h3><div class="detail-description">${escapeHtml(item.work_package_path)}</div></section>` : ""}
   ${acceptanceMatrixHtml(item.acceptance_matrix)}
-  ${knowledgeRecallHtml(item.knowledge_recall)}
+  ${knowledgeUsageHtml(item.knowledge_usage)}
   <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>
   ${sessionHtml(item)}
   ${moduleHtml(item)}`;
@@ -291,13 +291,29 @@ function acceptanceMatrixHtml(matrix) {
   return `<section class="detail-section"><h3>跨层验收矩阵</h3><div class="matrix-scroll"><table class="acceptance-matrix"><thead><tr><th>层</th><th>范围</th><th>验收要求</th><th>验证方式</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
-function knowledgeRecallHtml(record) {
+function knowledgeUsageHtml(record) {
   if (!record) return "";
-  const sources = record.recalled?.sources || [];
-  const result = record.result;
-  const sourceHtml = sources.length ? `<ul>${sources.map((source) => `<li><code>${escapeHtml(source.id)}</code> ${escapeHtml(source.path)} <small>匹配：${escapeHtml((source.matched_terms || []).join("、"))}</small></li>`).join("")}</ul>` : "<p>本任务未召回匹配资料。</p>";
-  const resultHtml = result ? `<p>命中反馈：${escapeHtml(result.status)}；命中 ${escapeHtml((result.hit_ids || []).join("、") || "无")}；未命中 ${escapeHtml((result.miss_ids || []).join("、") || "无")}</p>` : "<p>尚未收到完成报告中的命中反馈。</p>";
-  return `<section class="detail-section"><h3>知识召回</h3><div class="summary-box">${sourceHtml}${resultHtml}</div></section>`;
+  const scouts = record.scouts || [];
+  const queries = (record.queries || []).filter((query) => query.actor !== "scout");
+  const reads = (record.reads || []).filter((entry) => entry.actor !== "scout");
+  const adopted = record.adopted || [];
+  const scoutHtml = scouts.length
+    ? `<ul>${scouts.map((scout) => {
+        const evidence = (scout.evidence || []).map((item) => `<li><code>${escapeHtml(item.path || "")}</code>${item.section ? ` #${escapeHtml(item.section)}` : ""} <small>${escapeHtml(item.point || "")}</small></li>`).join("");
+        const body = scout.status !== "ok"
+          ? `<small>失败：${escapeHtml(scout.status || "")}</small>`
+          : scout.not_found
+            ? `<small>未找到；查证：${escapeHtml((scout.searched || []).join("；"))}</small>`
+            : `<div>${escapeHtml(scout.conclusion || "")}</div><ul>${evidence}</ul>`;
+        return `<li>探查：${escapeHtml(scout.question || "")}${body}</li>`;
+      }).join("")}</ul>`
+    : "";
+  const queryHtml = queries.length
+    ? `<ul>${queries.map((query) => `<li>查询：${escapeHtml(query.question || "")} <small>返回 ${(query.sources || []).length} 条</small><ul>${(query.sources || []).map((source) => `<li><code>${escapeHtml(source.path || "")}</code> <small>${escapeHtml(source.match_reason || "")}</small></li>`).join("")}</ul></li>`).join("")}</ul>`
+    : scouts.length ? "" : "<p>本任务尚未查询知识库。</p>";
+  const readHtml = reads.length ? `<p>已读：${reads.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>`).join("、")}</p>` : "";
+  const adoptedHtml = adopted.length ? `<p>已采用：${adopted.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>（${escapeHtml(entry.reason || "")}）`).join("、")}</p>` : "";
+  return `<section class="detail-section"><h3>知识查询轨迹</h3><div class="summary-box">${scoutHtml}${queryHtml}${readHtml}${adoptedHtml}</div></section>`;
 }
 
 function moduleHtml(item) {

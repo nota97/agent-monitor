@@ -119,6 +119,46 @@ class WorkItemSupplement(BaseModel):
     message: str = Field(min_length=1, max_length=20000)
 
 
+class KnowledgeSearchRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
+    domains: list[str] = Field(default_factory=list, max_length=8)
+    limit: int = Field(default=5, ge=1, le=10)
+    run_id: str | None = Field(default=None, max_length=32)
+    actor: Literal["main", "scout"] = "main"
+
+
+class KnowledgeReadRequest(BaseModel):
+    path: str = Field(min_length=8, max_length=1000)
+    section: str | None = Field(default=None, max_length=200)
+    run_id: str | None = Field(default=None, max_length=32)
+    actor: Literal["main", "scout"] = "main"
+
+
+class KnowledgeAdoptRequest(BaseModel):
+    path: str = Field(min_length=8, max_length=1000)
+    reason: str = Field(min_length=2, max_length=2000)
+    run_id: str | None = Field(default=None, max_length=32)
+
+
+class KnowledgeScoutEvidence(BaseModel):
+    path: str = Field(min_length=8, max_length=1000)
+    section: str | None = Field(default=None, max_length=200)
+    point: str = Field(min_length=1, max_length=500)
+
+
+class KnowledgeScoutReport(BaseModel):
+    question: str = Field(min_length=2, max_length=2000)
+    status: Literal["ok", "timeout", "invalid_output", "invalid_evidence", "spawn_failed"]
+    conclusion: str = Field(default="", max_length=2000)
+    confidence: Literal["high", "medium", "low"] | None = None
+    not_found: bool = False
+    evidence: list[KnowledgeScoutEvidence] = Field(default_factory=list, max_length=5)
+    searched: list[str] = Field(default_factory=list, max_length=10)
+    followup_paths: list[str] = Field(default_factory=list, max_length=5)
+    duration_ms: int = Field(default=0, ge=0)
+    run_id: str | None = Field(default=None, max_length=32)
+
+
 class ReviewImage(BaseModel):
     filename: str = Field(default="screenshot.png", max_length=255)
     data_url: str = Field(min_length=24, max_length=6_000_000)

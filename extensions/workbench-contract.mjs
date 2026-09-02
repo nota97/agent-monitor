@@ -11,4 +11,8 @@ const contract = JSON.parse(readFileSync(contractUrl, "utf-8"));
 export const WORKBENCH_MODE_ENTRY = contract.session_entries.workbench_mode;
 export const WORKBENCH_MODE_NOTIFICATION = contract.notifications.mode_change;
 export const WORK_MODE_ENV = contract.env.work_mode;
+export const WORK_ITEM_ID_ENV = contract.env.work_item_id;
+export const WORKBENCH_API_ENV = contract.env.workbench_api;
+export const WORK_RUN_ID_ENV = contract.env.work_run_id;
+export const KNOWLEDGE_ACTOR_ENV = contract.env.knowledge_actor;
 export default contract;

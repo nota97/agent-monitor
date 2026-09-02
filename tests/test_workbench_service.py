@@ -301,24 +301,22 @@ def test_workbench_prompt_requires_short_git_read_commands(tmp_path):
     assert "GIT_OPTIONAL_LOCKS=0" in prompt
 
 
-def test_workbench_prompt_includes_acceptance_matrix_and_knowledge_recall(tmp_path):
+def test_workbench_prompt_includes_query_driven_knowledge_guidance(tmp_path):
     from services.workbench_service import build_task_prompt
 
     project = Project(name="Recall Demo", repo_path=str(tmp_path))
     item = WorkItem(id="item-matrix", project_id=1, title="表单字段校验", description="补充接口验证")
 
-    prompt = build_task_prompt(
-        item,
-        project,
-        knowledge_recall={
-            "sources": [{"id": "K1", "path": "wiki/_fuyun/表单.md", "matched_terms": ["表单"], "summary": "回调契约"}]
-        },
-    )
+    prompt = build_task_prompt(item, project)
 
     assert "跨层验收矩阵" in prompt
     assert "[platform]" in prompt
-    assert "[K1] wiki/_fuyun/表单.md" in prompt
-    assert "知识召回复盘" in prompt
+    assert "knowledge_scout" in prompt
+    assert "knowledge_search" in prompt
+    assert "knowledge_adopt" in prompt
+    assert "探查子代理读过的不算数" in prompt
+    assert "单一事实源" in prompt
+    assert "[K1]" not in prompt
 
 
 def test_created_work_item_persists_acceptance_matrix(tmp_path):
@@ -1035,13 +1033,12 @@ def test_work_item_starts_pi_without_codex_before_escalation(tmp_path, monkeypat
     db = factory()
     assert Runtime.instances and "Codex 协助诊断结论" not in Runtime.instances[0].prompt
     assert "跨层验收矩阵" in Runtime.instances[0].prompt
-    assert "知识库召回" in Runtime.instances[0].prompt
+    assert "knowledge_search" in Runtime.instances[0].prompt
     assert db.query(TaskEvent).filter_by(work_item_id="item-scout", kind="acceptance_matrix_ready").count() == 1
-    recall_event = db.query(TaskEvent).filter_by(work_item_id="item-scout", kind="knowledge_recall").one()
-    assert json.loads(recall_event.payload)["run_id"]
+    assert db.query(TaskEvent).filter_by(work_item_id="item-scout", kind="knowledge_recall").count() == 0
 
 
-def test_requeued_review_reuses_same_session_knowledge_recall(tmp_path, monkeypatch):
+def test_requeued_review_does_not_reuse_static_knowledge_recall(tmp_path, monkeypatch):
     from services import pi_workbench_service
 
     factory = make_session_factory()
@@ -1050,16 +1047,8 @@ def test_requeued_review_reuses_same_session_knowledge_recall(tmp_path, monkeypa
     item = WorkItem(id="item-recall-reuse", project_id=1, title="继续修复", status="queued", session_id="same-session", next_prompt="保持原方案")
     db.add_all([project, item])
     db.flush()
-    add_event(
-        db,
-        item.id,
-        "knowledge_recall",
-        "已记录知识召回：1 条来源",
-        {"run_id": "old-run", "session_id": item.session_id, "query_terms": ["继续修复"], "knowledge_version": "v1", "sources": [{"id": "K1"}]},
-    )
     db.commit()
     db.close()
-    calls = []
 
     class Runtime:
         def __init__(self, item_id, run_id, project, session_id, prompt):
@@ -1068,25 +1057,15 @@ def test_requeued_review_reuses_same_session_knowledge_recall(tmp_path, monkeypa
         def start(self):
             pass
 
-    def reuse_recall(item, project, previous, excluded_paths=None):
-        calls.append(previous)
-        return {"query_terms": previous["query_terms"], "knowledge_version": "v1", "sources": previous["sources"], "reused": True}
-
     monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
     monkeypatch.setattr(pi_workbench_service, "PiRuntime", Runtime)
-    monkeypatch.setattr(pi_workbench_service, "recall_knowledge", reuse_recall)
     try:
         pi_workbench_service.start_work_item("item-recall-reuse")
     finally:
         pi_workbench_service._remove_runtime("item-recall-reuse")
 
     db = factory()
-    latest = db.query(TaskEvent).filter_by(work_item_id="item-recall-reuse", kind="knowledge_recall").order_by(TaskEvent.id.desc()).first()
-    payload = json.loads(latest.payload)
-    assert calls[0]["run_id"] == "old-run"
-    assert latest.message == "已沿用上一轮知识召回：1 条来源"
-    assert payload["session_id"] == "same-session"
-    assert payload["reused"] is True
+    assert db.query(TaskEvent).filter_by(work_item_id="item-recall-reuse", kind="knowledge_recall").count() == 0
 
 
 def test_work_item_starts_rclaude_for_investigation(tmp_path, monkeypatch):
@@ -1267,226 +1246,6 @@ def test_pi_completion_waits_for_work_package_strays_to_be_cleaned(tmp_path, mon
         assert runtime.settled is True
     finally:
         pi_workbench_service._remove_runtime(item_id)
-
-
-def test_pi_completion_reads_knowledge_recall_from_work_package_report(tmp_path, monkeypatch):
-    from services import pi_workbench_service
-
-    factory = make_session_factory()
-    db = factory()
-    project = Project(name="Recall Report", repo_path=str(tmp_path))
-    package = tmp_path / "work" / "WB-recall-report"
-    package.mkdir(parents=True)
-    (package / "完成报告.md").write_text(
-        "# 完成报告\n\n## 知识召回复盘\n- 命中：K1，采用对象定位。\n- 命中：K2，采用保存契约。\n- 未命中：K3，与本任务无关。\n",
-        encoding="utf-8",
-    )
-    item = WorkItem(
-        id="item-recall-report",
-        project_id=1,
-        title="读取知识复盘",
-        status="running",
-        mode="delivery",
-        work_package_path=str(package),
-    )
-    run = ExecutionRun(id="run-recall-report", work_item_id=item.id, session_id="session-recall-report", prompt="do it")
-    db.add_all([project, item, run])
-    db.flush()
-    add_event(
-        db,
-        item.id,
-        "knowledge_recall",
-        "已记录知识召回：3 条来源",
-        {"run_id": run.id, "sources": [{"id": "K1"}, {"id": "K2"}, {"id": "K3"}]},
-    )
-    db.commit()
-    item_id = item.id
-    run_id = run.id
-    session_id = run.session_id
-    runtime_project = Project(id=project.id, name=project.name, repo_path=project.repo_path)
-    db.close()
-
-    runtime = pi_workbench_service.PiRuntime(item_id, run_id, runtime_project, session_id, "do it", "delivery")
-    runtime.final_text = "完整报告见工作包。"
-    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
-    with pi_workbench_service._runtime_lock:
-        pi_workbench_service._runtimes[item_id] = runtime
-    try:
-        runtime._complete()
-    finally:
-        pi_workbench_service._remove_runtime(item_id)
-
-    db = factory()
-    event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_result").one()
-    payload = json.loads(event.payload)
-    assert event.message == "已记录知识召回复盘"
-    assert payload["hit_ids"] == ["K1", "K2"]
-    assert payload["miss_ids"] == ["K3"]
-
-
-def test_pi_completion_requests_recall_report_once_then_merges_addendum(tmp_path, monkeypatch):
-    from services import pi_workbench_service
-
-    factory = make_session_factory()
-    db = factory()
-    project = Project(name="Recall Gate", repo_path=str(tmp_path))
-    db.add(project)
-    db.commit()
-    item = WorkItem(id="item-recall-gate", project_id=project.id, title="召回补报", status="running", mode="investigate")
-    run = ExecutionRun(id="run-recall-gate", work_item_id=item.id, session_id="session-recall-gate", prompt="do it")
-    db.add_all([item, run])
-    db.flush()
-    add_event(
-        db,
-        item.id,
-        "knowledge_recall",
-        "已记录知识召回：1 条来源",
-        {"run_id": run.id, "sources": [{"id": "K1", "path": "wiki/demo/表单保存.md"}]},
-    )
-    db.commit()
-    item_id = item.id
-    run_id = run.id
-    session_id = run.session_id
-    runtime_project = Project(id=project.id, name=project.name, repo_path=str(tmp_path))
-    db.close()
-
-    runtime = pi_workbench_service.PiRuntime(item_id, run_id, runtime_project, session_id, "do it", "investigate")
-    runtime.final_text = "改动摘要：只读排查结论，但漏写复盘段落。"
-    sent = []
-    runtime.send = lambda payload: sent.append(payload)
-    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
-    with pi_workbench_service._runtime_lock:
-        pi_workbench_service._runtimes[item_id] = runtime
-    try:
-        runtime._complete()
-        first = factory()
-        assert runtime.settled is False
-        assert first.get(WorkItem, item_id).status == "running"
-        assert "知识召回复盘" in sent[0]["message"]
-        assert "K1 wiki/demo/表单保存.md" in sent[0]["message"]
-        assert first.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_report_requested").count() == 1
-
-        runtime.final_text = "## 知识召回复盘\n- 命中：K1，采用了保存规则。"
-        runtime._complete()
-        second = factory()
-        refreshed = second.get(WorkItem, item_id)
-        assert runtime.settled is True
-        assert refreshed.status == "done"
-        assert "改动摘要：只读排查结论" in refreshed.result_summary
-        assert "知识召回复盘" in refreshed.result_summary
-        event = second.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_result").one()
-        payload = json.loads(event.payload)
-        assert payload["status"] == "reported"
-        assert payload["hit_ids"] == ["K1"]
-        assert payload["followup_requested"] is True
-    finally:
-        pi_workbench_service._remove_runtime(item_id)
-
-
-def test_pi_process_exit_after_recall_request_completes_instead_of_failing(tmp_path, monkeypatch):
-    from services import pi_workbench_service
-
-    factory = make_session_factory()
-    db = factory()
-    project = Project(name="Recall Gate Exit", repo_path=str(tmp_path))
-    db.add(project)
-    db.commit()
-    item = WorkItem(id="item-recall-exit", project_id=project.id, title="补报期间进程退出", status="running", mode="investigate")
-    run = ExecutionRun(id="run-recall-exit", work_item_id=item.id, session_id="session-recall-exit", prompt="do it")
-    db.add_all([item, run])
-    db.flush()
-    add_event(
-        db,
-        item.id,
-        "knowledge_recall",
-        "已记录知识召回：1 条来源",
-        {"run_id": run.id, "sources": [{"id": "K1", "path": "wiki/demo/表单保存.md"}]},
-    )
-    db.commit()
-    item_id = item.id
-    run_id = run.id
-    session_id = run.session_id
-    runtime_project = Project(id=project.id, name=project.name, repo_path=str(tmp_path))
-    db.close()
-
-    runtime = pi_workbench_service.PiRuntime(item_id, run_id, runtime_project, session_id, "do it", "investigate")
-    runtime.final_text = "只读排查结论，漏写复盘段落。"
-    runtime.recall_report_requested = True
-    runtime.final_text_before_recall = runtime.final_text
-
-    class DeadProcess:
-        stdout = iter(())
-        stderr = None
-
-        def poll(self):
-            return 1
-
-    runtime.process = DeadProcess()
-    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
-    with pi_workbench_service._runtime_lock:
-        pi_workbench_service._runtimes[item_id] = runtime
-
-    runtime._read_stdout()
-
-    db = factory()
-    refreshed = db.get(WorkItem, item_id)
-    assert refreshed.status == "done"
-    assert "只读排查结论" in refreshed.result_summary
-    assert db.get(ExecutionRun, run_id).status == "success"
-    event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_result").one()
-    assert json.loads(event.payload)["status"] == "unreported"
-    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="failed").count() == 0
-
-
-def test_pi_completion_settles_when_recall_report_request_cannot_be_sent(tmp_path, monkeypatch):
-    from services import pi_workbench_service
-
-    factory = make_session_factory()
-    db = factory()
-    project = Project(name="Recall Gate Offline", repo_path=str(tmp_path))
-    db.add(project)
-    db.commit()
-    item = WorkItem(id="item-recall-offline", project_id=project.id, title="召回补报离线", status="running", mode="investigate")
-    run = ExecutionRun(id="run-recall-offline", work_item_id=item.id, session_id="session-recall-offline", prompt="do it")
-    db.add_all([item, run])
-    db.flush()
-    add_event(
-        db,
-        item.id,
-        "knowledge_recall",
-        "已记录知识召回：1 条来源",
-        {"run_id": run.id, "sources": [{"id": "K1", "path": "wiki/demo/表单保存.md"}]},
-    )
-    db.commit()
-    item_id = item.id
-    run_id = run.id
-    session_id = run.session_id
-    runtime_project = Project(id=project.id, name=project.name, repo_path=str(tmp_path))
-    db.close()
-
-    runtime = pi_workbench_service.PiRuntime(item_id, run_id, runtime_project, session_id, "do it", "investigate")
-    runtime.final_text = "只读排查结论，漏写复盘段落。"
-
-    def offline_send(payload):
-        raise RuntimeError("Pi 会话当前不在线")
-
-    runtime.send = offline_send
-    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
-    with pi_workbench_service._runtime_lock:
-        pi_workbench_service._runtimes[item_id] = runtime
-    try:
-        runtime._complete()
-    finally:
-        pi_workbench_service._remove_runtime(item_id)
-
-    db = factory()
-    assert db.get(WorkItem, item_id).status == "done"
-    event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_recall_result").one()
-    assert json.loads(event.payload)["status"] == "unreported"
 
 
 def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch):

@@ -8,9 +8,13 @@
     "project_root": "GALI_PROJECT_ROOT",
     "work_package": "GALI_WORK_PACKAGE",
     "work_package_candidate": "GALI_WORK_PACKAGE_CANDIDATE",
-    "review_owner": "GALI_REVIEW_OWNER"
+    "review_owner": "GALI_REVIEW_OWNER",
+    "workbench_api": "GALI_WORKBENCH_API",
+    "work_run_id": "GALI_WORK_RUN_ID",
+    "knowledge_actor": "GALI_KNOWLEDGE_ACTOR"
   },
   "reserved_env_keys": ["review_owner"],
+  "gate_env_keys": ["workbench_api", "work_run_id", "knowledge_actor"],
   "modes": ["investigate", "change", "delivery"],
   "session_entries": {
     "workbench_mode": "gali-workbench-mode/v1"
