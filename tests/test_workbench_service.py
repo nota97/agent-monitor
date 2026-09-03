@@ -222,6 +222,22 @@ def test_workbench_prompt_skips_root_cause_guidance_without_diagnostic_wording(t
     assert "先根因后改动" not in prompt
 
 
+def test_workbench_prompt_scout_guidance_switches_for_continuation_round(tmp_path):
+    from services.workbench_service import build_task_prompt
+
+    project = Project(name="Rework Demo", repo_path=str(tmp_path))
+    fresh = WorkItem(id="item-fresh", project_id=1, title="修复校验")
+    rework = WorkItem(id="item-rework", project_id=1, title="修复校验", next_prompt="复核意见：漏改泰国编排")
+
+    fresh_prompt = build_task_prompt(fresh, project)
+    rework_prompt = build_task_prompt(rework, project)
+
+    assert "开工前把任务翻译成 1-2 个具体问题" in fresh_prompt
+    assert "不要对已答问题重复探查" not in fresh_prompt
+    assert "不要对已答问题重复探查" in rework_prompt
+    assert "开工前把任务翻译成 1-2 个具体问题" not in rework_prompt
+
+
 def test_workbench_prompt_requires_homologous_object_checklist(tmp_path):
     from services.workbench_service import build_task_prompt
 

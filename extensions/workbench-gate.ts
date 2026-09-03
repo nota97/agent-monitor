@@ -31,11 +31,20 @@ const SCOUT_TIMEOUT_MS = 6 * 60 * 1000;
 // 探查降档（用户拍板 2026-09-02）：只读探查用 luna；luna 不在 gateway-fallback 降级链内，
 // 网关持续失败时 scout 直接失败并提示主代理改用 knowledge_search 直查，不切档
 const SCOUT_MODEL = "s2a/gpt-5.6-luna";
+// 止损（2026-09-03）：回合上限管不住并发查询量（实测单次探查 38 连查），按查询次数设预算并对
+// 连续低产出熔断。scout 每次探查独立 spawn 子进程，下面的模块级状态天然就是单次探查作用域。
+const SCOUT_SEARCH_BUDGET = 12;
+const SCOUT_LOW_YIELD_LIMIT = 3;
+let scoutSearchCalls = 0;
+let scoutLowYieldStreak = 0;
+const scoutSeenPaths = new Set<string>();
 const SCOUT_SYSTEM_PROMPT = `你是知识库探查子代理（scout），只回答给定的探查问题，不做任何开发工作。
 可用工具只有 knowledge_search 和 knowledge_read。工作方式：
 1. 先用 knowledge_read 读相关域的 wiki/<域>/_index.md 建立导航再进实体页；页内 [[链接]] 指针要跟进。
 2. 控制在 15 个回合内；knowledge_read 尽量带 section 只取所需章节。
 3. 结论只能建立在你读过的页上，search 摘录不能当证据。
+4. knowledge_search 总预算 ${SCOUT_SEARCH_BUDGET} 次；禁止单个词的查询（至少组合两个概念），与已发查询高度重合的换词重试无意义。
+5. 收到「低产出熔断」提示后必须停止搜索：诚实的 not_found 加具体的 searched 清单，比继续换词更有价值。
 最终消息必须是纯 JSON（无 markdown 围栏、无多余文字）：
 {"conclusion": "直接回答问题，≤2000字", "confidence": "high|medium|low", "not_found": false,
  "evidence": [{"path": "wiki/…", "section": "章节名或null", "point": "该页支撑结论的一句话"}],
@@ -53,9 +62,33 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
-function runScoutProcess(question: string, domains: string[] | undefined): Promise<{ status: string; finalText: string; durationMs: number }> {
+// 返工轮去重（2026-09-03）：scout 子进程零记忆，把本任务已读页清单注入探查任务文本，
+// 避免跨轮重复通读；证据回读校验仍在服务端（actor=scout read 事件按任务级累计）。
+async function fetchPriorKnowledgeContext(): Promise<string> {
+	try {
+		const baseUrl = process.env[WORKBENCH_API_ENV];
+		if (!baseUrl) return "";
+		const response = await fetch(`${baseUrl}/api/workbench/items/${process.env[WORK_ITEM_ID_ENV]}/knowledge/context`, { signal: AbortSignal.timeout(10_000) });
+		if (!response.ok) return "";
+		const context: any = await response.json().catch(() => null);
+		const readPaths: string[] = (Array.isArray(context?.read_paths) ? context.read_paths : []).map(String).filter(Boolean).slice(0, 30);
+		if (!readPaths.length) return "";
+		const reasons = new Map<string, string>(
+			(Array.isArray(context?.adopted) ? context.adopted : []).map((entry: any): [string, string] => [String(entry?.path || ""), String(entry?.reason || "")]),
+		);
+		const lines = readPaths.map((path) => {
+			const reason = reasons.get(path);
+			return `- ${path}${reason ? `（已采用：${reason.slice(0, 120)}）` : ""}`;
+		});
+		return `\n本任务此前已读过的知识页（避免重复通读，聚焦增量；要作为证据引用的页仍须自行 knowledge_read 回读）：\n${lines.join("\n")}`;
+	} catch {
+		return "";
+	}
+}
+
+function runScoutProcess(question: string, domains: string[] | undefined, priorContext: string): Promise<{ status: string; finalText: string; durationMs: number }> {
 	const gatePath = fileURLToPath(import.meta.url);
-	const task = `探查问题：${question}${domains?.length ? `\n限定知识域：${domains.join("、")}` : ""}`;
+	const task = `探查问题：${question}${domains?.length ? `\n限定知识域：${domains.join("、")}` : ""}${priorContext}`;
 	const args = [
 		"--mode", "json", "-p", "--no-session",
 		"--model", SCOUT_MODEL,
@@ -198,9 +231,30 @@ export default function workbenchGate(pi: ExtensionAPI) {
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
 		}),
 		async execute(_toolCallId, params) {
+			const isScout = process.env[KNOWLEDGE_ACTOR_ENV] === "scout";
+			if (isScout && scoutSearchCalls >= SCOUT_SEARCH_BUDGET) {
+				return { content: [{ type: "text", text: `查询预算（${SCOUT_SEARCH_BUDGET} 次）已用完。停止搜索，基于已读页收敛结论；证据不足就 not_found=true，并在 searched 里列出已查关键词。` }] };
+			}
 			try {
 				const result = await knowledgeRequest(`/api/workbench/items/${process.env[WORK_ITEM_ID_ENV]}/knowledge/search`, params as Record<string, unknown>);
-				return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+				let text = JSON.stringify(result, null, 2);
+				if (isScout) {
+					scoutSearchCalls += 1;
+					const paths = (Array.isArray((result as any).sources) ? (result as any).sources : [])
+						.map((source: any) => String(source?.path || ""))
+						.filter(Boolean);
+					const freshCount = paths.filter((path: string) => !scoutSeenPaths.has(path)).length;
+					for (const path of paths) scoutSeenPaths.add(path);
+					if (freshCount === 0 || paths.length <= 2) scoutLowYieldStreak += 1;
+					else scoutLowYieldStreak = 0;
+					const lines: string[] = [];
+					if (scoutLowYieldStreak >= SCOUT_LOW_YIELD_LIMIT) {
+						lines.push(`⚠️ 低产出熔断：连续 ${scoutLowYieldStreak} 次查询未产出新知识页，该主题很可能无知识库覆盖。停止换词重试，转为回读已有最相关页或直接 not_found 收尾。`);
+					}
+					lines.push(text, `[预算] 已用 ${scoutSearchCalls}/${SCOUT_SEARCH_BUDGET}`);
+					text = lines.join("\n");
+				}
+				return { content: [{ type: "text", text }] };
 			} catch (error) {
 				return { content: [{ type: "text", text: `知识查询失败：${error instanceof Error ? error.message : String(error)}` }] };
 			}
@@ -254,7 +308,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params) {
 			const { question, domains } = params as { question: string; domains?: string[] };
-			const outcome = await runScoutProcess(question, domains);
+			const outcome = await runScoutProcess(question, domains, await fetchPriorKnowledgeContext());
 			let status = outcome.status;
 			let report: Record<string, any> = {};
 			if (status === "ok") {

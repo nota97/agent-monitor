@@ -198,3 +198,54 @@ def test_scout_failure_status_is_recorded_without_validation(tmp_path):
     assert report_item_knowledge_scout("item-fail", failed, session) == {"success": True}
     event = session.query(TaskEvent).filter_by(work_item_id="item-fail", kind="knowledge_scout").one()
     assert "timeout" in event.message
+
+
+def test_knowledge_context_lists_read_paths_with_adopt_reasons(tmp_path, monkeypatch):
+    from api.workbench import adopt_item_knowledge, item_knowledge_context, read_item_knowledge
+
+    root = tmp_path / "GALIXXX"
+    domain = root / "wiki" / "demo"
+    domain.mkdir(parents=True)
+    (domain / "保存.md").write_text("# 保存规则\n正文", encoding="utf-8")
+    (domain / "规则.md").write_text("# 规则\n正文", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    session = _session_with_item("item-context", tmp_path / "demo")
+
+    read_item_knowledge("item-context", KnowledgeReadRequest(path="wiki/demo/保存.md", actor="scout"), session)
+    read_item_knowledge("item-context", KnowledgeReadRequest(path="wiki/demo/保存.md"), session)
+    read_item_knowledge("item-context", KnowledgeReadRequest(path="wiki/demo/规则.md"), session)
+    adopt_item_knowledge("item-context", KnowledgeAdoptRequest(path="wiki/demo/保存.md", reason="采用保存约束"), session)
+
+    context = item_knowledge_context("item-context", session)
+
+    assert context["read_paths"] == ["wiki/demo/保存.md", "wiki/demo/规则.md"]
+    assert context["adopted"] == [{"path": "wiki/demo/保存.md", "reason": "采用保存约束"}]
+
+
+def test_scout_report_records_search_calls_for_own_run_only(tmp_path, monkeypatch):
+    import json
+
+    from api.workbench import report_item_knowledge_scout, search_item_knowledge
+    from schemas import KnowledgeScoutReport
+
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "规则.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 规则\nbeforeSave 正文", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    session = _session_with_item("item-calls", tmp_path / "demo")
+    session.add_all([
+        ExecutionRun(id="run-calls", work_item_id="item-calls", session_id="session-calls", prompt="do it"),
+        ExecutionRun(id="run-other", work_item_id="item-calls", session_id="session-other", prompt="do it"),
+    ])
+    session.commit()
+
+    search_item_knowledge("item-calls", KnowledgeSearchRequest(question="beforeSave 怎么写？", run_id="run-calls", actor="scout"), session)
+    search_item_knowledge("item-calls", KnowledgeSearchRequest(question="beforeSave 回调？", run_id="run-calls", actor="scout"), session)
+    search_item_knowledge("item-calls", KnowledgeSearchRequest(question="beforeSave 主代理直查？", run_id="run-calls"), session)
+    search_item_knowledge("item-calls", KnowledgeSearchRequest(question="beforeSave 别的 run？", run_id="run-other", actor="scout"), session)
+
+    report = KnowledgeScoutReport(question="保存有什么坑？", status="timeout", run_id="run-calls")
+    assert report_item_knowledge_scout("item-calls", report, session) == {"success": True}
+    event = session.query(TaskEvent).filter_by(work_item_id="item-calls", kind="knowledge_scout").one()
+    assert json.loads(event.payload)["search_calls"] == 2

@@ -650,9 +650,15 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
     continuation = f"\n\n复核补充要求：\n{item.next_prompt}" if item.next_prompt else ""
     escalation_context = f"\n\n只读协助诊断结论：\n{codex_escalation}" if codex_escalation else ""
     acceptance_context = acceptance_matrix_prompt(item)
+    # next_prompt 非空=续跑轮（复核驳回/恢复），但不保证同 session（上下文污染重启会换新 session），措辞用条件式
+    knowledge_scout_step = (
+        "① 本轮为继续执行：此前轮次的探查结论与读页若仍在会话上下文中直接复用；仅当复核意见或新发现引出新问题时才再起 `knowledge_scout`，不要对已答问题重复探查；"
+        if item.next_prompt
+        else "① 开工前把任务翻译成 1-2 个具体问题交给 `knowledge_scout` 探查（开放性问题——既有约定、已知坑、同类改动先例）；"
+    )
     knowledge_context = (
         "知识库：工作台不会预先注入或代替你匹配知识页。涉及客户实例或平台知识时，先遵守 AGENTS.md 的域判断，按三步走："
-        "① 开工前把任务翻译成 1-2 个具体问题交给 `knowledge_scout` 探查（开放性问题——既有约定、已知坑、同类改动先例）；"
+        + knowledge_scout_step +
         "② 任务中出现已知实体锚点（表名/编码/接口名）时直接用 `knowledge_search` 查，不必再起探查；"
         "③ scout 结论或候选片段只是线索，实际采用某页影响结论或实现前，必须自己用 `knowledge_read` 回读原文（探查子代理读过的不算数），再调用 `knowledge_adopt` 记录依据。"
         "Skill 不在知识查询范围内，仍按原有机制加载。"

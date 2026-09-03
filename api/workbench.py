@@ -187,10 +187,38 @@ def report_item_knowledge_scout(item_id: str, payload: KnowledgeScoutReport, db:
         item.id,
         "knowledge_scout",
         f"知识探查[{payload.status}]：{payload.question[:80]}",
-        {"run_id": run_id, **payload.model_dump(exclude={"run_id"})},
+        {"run_id": run_id, "search_calls": _scout_query_count(db, item.id, run_id), **payload.model_dump(exclude={"run_id"})},
     )
     db.commit()
     return {"success": True}
+
+
+@router.get("/api/workbench/items/{item_id}/knowledge/context")
+def item_knowledge_context(item_id: str, db: Session = Depends(get_db)) -> dict:
+    item, _ = _knowledge_item(item_id, db)
+    read_paths: list[str] = []
+    adopted_reasons: dict[str, str] = {}
+    for event in db.query(TaskEvent).filter(TaskEvent.work_item_id == item.id, TaskEvent.kind.in_(["knowledge_read", "knowledge_adopted"])).order_by(TaskEvent.id).all():
+        data = _event_payload(event.payload or "")
+        path = str(data.get("path") or "")
+        if not path:
+            continue
+        if event.kind == "knowledge_read":
+            if path not in read_paths:
+                read_paths.append(path)
+        else:
+            adopted_reasons[path] = str(data.get("reason") or "")
+    return {"read_paths": read_paths, "adopted": [{"path": path, "reason": reason} for path, reason in adopted_reasons.items()]}
+
+
+def _scout_query_count(db: Session, item_id: str, run_id: str | None) -> int:
+    # 止损观测字段：本 run 内 scout 已发起的 knowledge_query 累计数（同 run 多次探查时含前次）
+    count = 0
+    for event in db.query(TaskEvent).filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "knowledge_query").all():
+        data = _event_payload(event.payload or "")
+        if data.get("actor") == "scout" and data.get("run_id") == run_id:
+            count += 1
+    return count
 
 
 def _knowledge_read_paths(db: Session, item_id: str, actor: str) -> set[str]:
