@@ -846,7 +846,7 @@ class PiRuntime:
             )
             add_event(db, item.id, "review_ready", "Pi 执行完成，等待你的复核")
             db.commit()
-            _notify(f"任务《{item.title}》已完成执行，等待复核")
+            _notify(f"任务《{item.title}》已完成执行，等待复核", telegram=True)
         finally:
             db.close()
             if self.settled and self.process and self.process.poll() is None:
@@ -895,7 +895,7 @@ class PiRuntime:
                 run.ended_at = now()
             db.commit()
             if item and _is_gateway_failure(error):
-                _notify(f"任务《{item.title}》网关连接多次失败，已进入待复核列表")
+                _notify(f"任务《{item.title}》网关连接多次失败，已进入待复核列表", telegram=True)
         finally:
             db.close()
 
