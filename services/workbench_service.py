@@ -661,7 +661,7 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
         + knowledge_scout_step +
         "② 任务中出现已知实体锚点（表名/编码/接口名）时直接用 `knowledge_search` 查，不必再起探查；"
         "③ scout 结论或候选片段只是线索，实际采用某页影响结论或实现前，必须自己用 `knowledge_read` 回读原文（探查子代理读过的不算数），再调用 `knowledge_adopt` 记录依据。"
-        "Skill 不在知识查询范围内，仍按原有机制加载。"
+        "Skill 不在知识查询范围内，仍按原有机制加载。知识页与 skill 正文不一致时一律以 skill 为准——带 #指针 标签的页口诀只是索引摘要，采用前按页内落点核对 skill 权威章节，不要拿口诀直接当结论。"
     )
     package = work_package_path(item, project)
     mode = work_item_mode(item)
@@ -736,7 +736,7 @@ Mac 项目目录：{project.repo_path}
 任务内容：
 {task_context}
 
-知识库不做预置召回；如需知识，请按当前项目 AGENTS.md 自行读取相关域索引和原文。本执行器未接入工作台知识查询轨迹。
+知识库不做预置召回；如需知识，请按当前项目 AGENTS.md 自行读取相关域索引和原文。知识页与 skill 正文不一致时一律以 skill 为准——带 #指针 标签的页口诀只是索引摘要，按页内落点核对 skill 权威章节。本执行器未接入工作台知识查询轨迹。
 
 这是只读排查任务：只做定位、读取、复现和验证，不修改项目文件、数据库、Fuyun 配置或远端环境；不提交、推送、部署或更新 Redmine。
 完成后直接给出根因、证据、最小改动建议、已执行命令及结果、待人工确认项。若信息不足，明确缺少什么，不要等待工作台交互。
