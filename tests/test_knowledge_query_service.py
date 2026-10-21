@@ -219,7 +219,10 @@ def test_knowledge_context_lists_read_paths_with_adopt_reasons(tmp_path, monkeyp
     context = item_knowledge_context("item-context", session)
 
     assert context["read_paths"] == ["wiki/demo/保存.md", "wiki/demo/规则.md"]
-    assert context["adopted"] == [{"path": "wiki/demo/保存.md", "reason": "采用保存约束"}]
+    assert len(context["adopted"]) == 1
+    assert context["adopted"][0]["path"] == "wiki/demo/保存.md"
+    assert context["adopted"][0]["reason"] == "采用保存约束"
+    assert len(context["adopted"][0]["read_hash"]) == 64
 
 
 def test_scout_report_records_search_calls_for_own_run_only(tmp_path, monkeypatch):
@@ -249,3 +252,60 @@ def test_scout_report_records_search_calls_for_own_run_only(tmp_path, monkeypatc
     assert report_item_knowledge_scout("item-calls", report, session) == {"success": True}
     event = session.query(TaskEvent).filter_by(work_item_id="item-calls", kind="knowledge_scout").one()
     assert json.loads(event.payload)["search_calls"] == 2
+
+
+def test_adopt_tracks_exact_read_section_and_version_and_rejects_stale_read(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from api.workbench import adopt_item_knowledge, read_item_knowledge
+    from fastapi import HTTPException
+
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "规则.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 规则\n## 保存\n成功返回 true\n## 删除\n先留证据", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    session = _session_with_item("item-version", tmp_path / "demo")
+    path = "wiki/demo/规则.md"
+    read = read_item_knowledge("item-version", KnowledgeReadRequest(path=path, section="保存"), session)
+    expected_hash = hashlib.sha256(page.read_bytes()).hexdigest()
+    assert read["read_hash"] == expected_hash
+    adopted = KnowledgeAdoptRequest(path=path, section="保存", read_hash=expected_hash, reason="采用成功返回值约束")
+    adopt_item_knowledge("item-version", adopted, session)
+    event = session.query(TaskEvent).filter_by(kind="knowledge_adopted").one()
+    data = json.loads(event.payload)
+    assert data["section"] == "保存"
+    assert data["read_hash"] == expected_hash
+    assert session.get(TaskEvent, data["read_event_id"]).kind == "knowledge_read"
+    with pytest.raises(HTTPException):
+        adopt_item_knowledge("item-version", KnowledgeAdoptRequest(path=path, section="删除", reason="采用删除规则"), session)
+    page.write_text("# 规则\n## 保存\n规则已更新", encoding="utf-8")
+    with pytest.raises(HTTPException) as exc:
+        adopt_item_knowledge("item-version", adopted, session)
+    assert "变化" in exc.value.detail
+    # 旧参数调用仍关联本人最新读过的章节，而不是声称读过整页。
+    read_item_knowledge("item-version", KnowledgeReadRequest(path=path, section="保存"), session)
+    adopt_item_knowledge("item-version", KnowledgeAdoptRequest(path=path, reason="采用更新后的约束"), session)
+    latest = session.query(TaskEvent).filter_by(kind="knowledge_adopted").order_by(TaskEvent.id.desc()).first()
+    assert json.loads(latest.payload)["section"] == "保存"
+    assert json.loads(latest.payload)["read_hash"] != expected_hash
+
+
+def test_adopt_legacy_read_requires_reread_and_full_read_allows_section(tmp_path, monkeypatch):
+    from api.workbench import adopt_item_knowledge, read_item_knowledge
+    from fastapi import HTTPException
+    from services.workbench_service import add_event
+
+    root = tmp_path / "GALIXXX"
+    page = root / "wiki" / "demo" / "规则.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# 规则\n## 保存\n已验证", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    session = _session_with_item("item-legacy", tmp_path / "demo")
+    path = "wiki/demo/规则.md"
+    add_event(session, "item-legacy", "knowledge_read", "历史读取", {"path": path})
+    session.commit()
+    with pytest.raises(HTTPException):
+        adopt_item_knowledge("item-legacy", KnowledgeAdoptRequest(path=path, reason="采用历史约束"), session)
+    read_item_knowledge("item-legacy", KnowledgeReadRequest(path=path), session)
+    assert adopt_item_knowledge("item-legacy", KnowledgeAdoptRequest(path=path, section="保存", reason="采用保存约束"), session) == {"success": True}

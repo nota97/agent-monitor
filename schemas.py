@@ -137,6 +137,8 @@ class KnowledgeReadRequest(BaseModel):
 class KnowledgeAdoptRequest(BaseModel):
     path: str = Field(min_length=8, max_length=1000)
     reason: str = Field(min_length=2, max_length=2000)
+    section: str | None = Field(default=None, min_length=1, max_length=200)
+    read_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     run_id: str | None = Field(default=None, max_length=32)
 
 

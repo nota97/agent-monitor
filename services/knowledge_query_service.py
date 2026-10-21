@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -85,7 +86,8 @@ def read_knowledge(path: str, section: str | None = None) -> dict:
         stat = target.stat()
         if stat.st_size > _MAX_FILE_BYTES:
             raise ValueError("知识页超过读取上限")
-        content = target.read_text(encoding="utf-8")
+        raw = target.read_bytes()
+        content = raw.decode("utf-8")
     except OSError as exc:
         raise ValueError(f"无法读取知识页：{exc}") from exc
 
@@ -93,6 +95,8 @@ def read_knowledge(path: str, section: str | None = None) -> dict:
     truncated = len(selected) > _MAX_READ_CHARS
     return {
         "path": str(target.relative_to(root)),
+        "section": section,
+        "read_hash": hashlib.sha256(raw).hexdigest(),
         "content": selected[:_MAX_READ_CHARS],
         "truncated": truncated,
         "updated_at": stat.st_mtime_ns,

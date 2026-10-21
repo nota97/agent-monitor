@@ -1,5 +1,8 @@
 import json
 import tarfile
+from unittest.mock import Mock
+
+import pytest
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -11,8 +14,17 @@ import subprocess
 from database.session import Base
 from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
 from schemas import ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
+from settings import get_settings
 from services.redmine_service import normalize_issue
 from services.workbench_service import add_event, approve_review, archive_stale_work_packages, backfill_acceptance_matrix, cleanup_review_images, create_project, create_project_from_template, create_work_item, ensure_work_package, extract_fuyun_change_summary, item_dict, item_events, reject_review, retry_redmine_sync, snapshot, update_module_key
+
+
+@pytest.fixture(autouse=True)
+def isolated_workbench_notifications(monkeypatch):
+    # 业务测试只记录通知调用，禁止使用本机真实 TG / 微信 / macOS 通知配置。
+    notify = Mock()
+    monkeypatch.setattr("services.pi_workbench_service._notify", notify)
+    return notify
 
 
 def make_db():
@@ -176,7 +188,7 @@ def test_workbench_prompt_delegates_shared_workflow_rules_to_pi(tmp_path):
     prompt = build_task_prompt(item, project)
 
     assert "涉及 Fuyun、凭证与业务验证时" in prompt
-    assert "遵守当前 Pi 已注入的全局提示、项目上下文和工具门禁" in prompt
+    assert "按 Pi 浮云流程指针读取相关规则，并遵守项目上下文和工具门禁" in prompt
     assert "payload_path" not in prompt
 
 
@@ -188,9 +200,27 @@ def test_workbench_prompt_executes_clear_minimal_change_without_confirmation(tmp
 
     prompt = build_task_prompt(item, project)
 
-    assert "根因与最小方案明确后直接执行修改" in prompt
+    assert "根因与最小方案明确后，在当前任务模式与授权范围内直接执行修改" in prompt
     assert "不要仅为确认方案请求用户" in prompt
     assert "存在会显著改变实现或影响范围的多种解读" in prompt
+
+
+def test_workbench_prompt_requires_endpoint_release_check_and_upfront_isomorph_scan(tmp_path):
+    from services.workbench_service import build_task_prompt
+
+    project = Project(name="Release Demo", repo_path=str(tmp_path))
+    item = WorkItem(id="item-release", project_id=1, title="新增导入接口")
+
+    prompt = build_task_prompt(item, project)
+
+    assert "核对实际调用入口及发布依赖" in prompt
+    assert "保留为待发布候选" in prompt
+    assert "分别记录代码完成、平台配置写入、接口部署、业务验证四项状态" in prompt
+    assert "平台回读通过不等于业务功能可用" in prompt
+    assert "动手前盘点与改动目标同构或共用的关联对象" in prompt
+    assert "不要等到收尾再补清单" in prompt
+    assert "探索模式的写操作按其升级门禁处理" in prompt
+    assert "按第 6 条" not in prompt and "按第 2 条" not in prompt
 
 
 def test_workbench_prompt_requires_root_cause_first_for_diagnostic_wording(tmp_path):
@@ -248,7 +278,9 @@ def test_workbench_prompt_requires_homologous_object_checklist(tmp_path):
 
     assert "## 同构对象清单" in prompt
     assert "对象 → 改/不改 → 理由" in prompt
-    assert "成对的正确表/错误表" in prompt
+    assert "reviewer-fuyun.md" in prompt
+    assert "涉及浮云元数据或编排时" in prompt
+    assert "成对的正确表/错误表" not in prompt
 
 
 def test_workbench_prompt_requires_clone_checklist_for_clone_wording(tmp_path):
@@ -513,7 +545,6 @@ def test_workbench_prompt_keeps_pi_reviewer_after_codex_escalation(tmp_path):
     prompt = build_task_prompt(item, project, "涉及 src/api.py")
 
     assert "只读协助诊断结论" in prompt
-    assert "不替代也不重复 Pi 自身的 reviewer 流程" in prompt
 
 
 def test_completed_items_sort_by_completion_time_not_priority(tmp_path):
@@ -919,6 +950,8 @@ def test_restart_pi_runtime_reuses_session(tmp_path, monkeypatch):
     assert new_run.session_id == "same-session"
     assert current_runtime.started is True
     assert "安全重启" in current_runtime.prompt
+    assert "沿用本会话" in current_runtime.prompt
+    assert "执行要求：" not in current_runtime.prompt
 
 
 def test_gateway_failure_enters_review_with_reason(tmp_path, monkeypatch):
@@ -1052,6 +1085,55 @@ def test_work_item_starts_pi_without_codex_before_escalation(tmp_path, monkeypat
     assert "knowledge_search" in Runtime.instances[0].prompt
     assert db.query(TaskEvent).filter_by(work_item_id="item-scout", kind="acceptance_matrix_ready").count() == 1
     assert db.query(TaskEvent).filter_by(work_item_id="item-scout", kind="knowledge_recall").count() == 0
+
+
+@pytest.mark.parametrize("previous_session", ["same-session", "old-session", None])
+def test_review_continuation_prompt_reuses_only_current_session(tmp_path, monkeypatch, previous_session):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Review Continuation", repo_path=str(tmp_path))
+    item = WorkItem(
+        id="item-continuation", project_id=1, title="继续修复", status="queued",
+        session_id="same-session", description="原始需求全文", mode="delivery",
+        next_prompt="补齐平台触发入口\n\n只读诊断：复用参数视图",
+    )
+    db.add_all([project, item])
+    db.flush()
+    if previous_session:
+        db.add(ExecutionRun(
+            id="previous-run", work_item_id=item.id, session_id=previous_session,
+            prompt="初始任务", status="success",
+        ))
+    db.commit()
+    db.close()
+    started = []
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service.PiRuntime, "start", lambda runtime: started.append(runtime))
+    try:
+        pi_workbench_service.start_work_item("item-continuation")
+    finally:
+        pi_workbench_service._remove_runtime("item-continuation")
+
+    runtime = started[0]
+    assert runtime.session_id == "same-session"
+    assert "补齐平台触发入口" in runtime.prompt
+    assert "只读诊断：复用参数视图" in runtime.prompt
+    if previous_session == "same-session":
+        assert "沿用本会话" in runtime.prompt
+        assert "原始需求全文" not in runtime.prompt
+        assert "跨层验收矩阵（启动前已生成" not in runtime.prompt
+        assert "执行要求：" not in runtime.prompt
+        assert "禁止提交、推送" in runtime.prompt
+    else:
+        assert "原始需求全文" in runtime.prompt
+        assert "执行要求：" in runtime.prompt
+    db = factory()
+    run = db.get(ExecutionRun, runtime.run_id)
+    assert run.prompt == runtime.prompt
+    assert db.get(WorkItem, "item-continuation").session_id == "same-session"
+    db.close()
 
 
 def test_requeued_review_does_not_reuse_static_knowledge_recall(tmp_path, monkeypatch):
@@ -1217,7 +1299,7 @@ def test_investigation_upgrade_creates_change_package_and_baseline(tmp_path, mon
     assert factory().query(TaskEvent).filter_by(work_item_id=item_id, kind="review_baseline").count() == 1
 
 
-def test_pi_completion_waits_for_work_package_strays_to_be_cleaned(tmp_path, monkeypatch):
+def test_pi_completion_waits_for_work_package_strays_to_be_cleaned(tmp_path, monkeypatch, isolated_workbench_notifications):
     from services import pi_workbench_service
 
     factory = make_session_factory()
@@ -1260,18 +1342,20 @@ def test_pi_completion_waits_for_work_package_strays_to_be_cleaned(tmp_path, mon
         assert second.query(Review).filter_by(work_item_id=item_id).count() == 1
         assert second.query(TaskEvent).filter_by(work_item_id=item_id, kind="acceptance_matrix_backfilled").count() == 1
         assert runtime.settled is True
+        isolated_workbench_notifications.assert_called_once_with("任务《整理工作包》已完成执行，等待复核", telegram=True)
     finally:
         pi_workbench_service._remove_runtime(item_id)
 
 
-def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch):
+@pytest.mark.parametrize("send_fails", [False, True])
+def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch, send_fails):
     from services.codex_scout_service import CodexEscalationResult
     from services import pi_workbench_service
 
     factory = make_session_factory()
     db = factory()
     project = Project(name="Escalation Handoff", repo_path=str(tmp_path))
-    item = WorkItem(id="item-escalation", project_id=1, title="诊断任务", status="running", next_prompt="首次复核反馈")
+    item = WorkItem(id="item-escalation", project_id=1, title="诊断任务", status="running", session_id="diagnosis-session", next_prompt="首次复核反馈")
     db.add_all([project, item])
     db.commit()
     item_id = item.id
@@ -1280,6 +1364,8 @@ def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch):
 
     class Runtime:
         def send(self, payload):
+            if send_fails:
+                raise RuntimeError("会话离线")
             sent.append(payload)
 
     monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
@@ -1295,9 +1381,88 @@ def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch):
     db = factory()
     recovered = db.get(WorkItem, item_id)
     assert recovered.status == "running"
-    assert "建议先复现接口返回值" in sent[0]["message"]
+    if not send_fails:
+        assert "建议先复现接口返回值" in sent[0]["message"]
     assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_ready").count() == 1
-    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_delivered").count() == 1
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_delivered").count() == (0 if send_fails else 1)
+    project = db.get(Project, recovered.project_id)
+    prompt, pending = pi_workbench_service._execution_prompt(db, recovered, project, None)
+    assert ("建议先复现接口返回值" in prompt) == send_fails
+    assert (pending is not None) == send_fails
+    recovered.session_id = "new-diagnosis-session"
+    prompt, pending = pi_workbench_service._execution_prompt(db, recovered, project, None)
+    assert "建议先复现接口返回值" in prompt
+    assert pending is not None
+
+
+@pytest.mark.parametrize("start_fails", [False, True])
+def test_queued_diagnosis_marked_only_after_runtime_start(tmp_path, monkeypatch, start_fails):
+    from services import pi_workbench_service
+    from services.workbench_service import pending_review_diagnosis
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Queued Diagnosis", repo_path=str(tmp_path))
+    item = WorkItem(id="queued-diagnosis", project_id=1, title="继续修复", status="queued", session_id="queued-session", next_prompt="修复入口")
+    db.add_all([project, item])
+    db.flush()
+    db.add(ExecutionRun(id="prior-diagnosis-run", work_item_id=item.id, session_id=item.session_id, prompt="原任务", status="success"))
+    add_event(db, item.id, "codex_escalation_ready", "诊断完成", {"summary": "参数视图结论"})
+    db.commit()
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    sent = []
+
+    def start(runtime):
+        if start_fails:
+            raise RuntimeError("启动失败")
+        sent.append(runtime.prompt)
+
+    monkeypatch.setattr(pi_workbench_service.PiRuntime, "start", start)
+    try:
+        pi_workbench_service.start_work_item(item.id)
+    finally:
+        pi_workbench_service._remove_runtime(item.id)
+    db.expire_all()
+    assert (pending_review_diagnosis(db, item) is not None) == start_fails
+    if not start_fails:
+        assert sent[0].count("参数视图结论") == 1
+        item.status = "review"
+        latest_run = db.query(ExecutionRun).filter(ExecutionRun.id != "prior-diagnosis-run").one()
+        db.add(Review(id="queued-diagnosis-review", work_item_id=item.id, run_id=latest_run.id, status="pending"))
+        db.commit()
+        reject_review(db, item, ReviewReject(feedback="再次修复"))
+        prompt, pending = pi_workbench_service._execution_prompt(db, item, project, None)
+        assert "再次修复" in prompt
+        assert "参数视图结论" not in prompt
+        assert pending is None
+
+
+def test_failed_retry_preserves_session_and_only_latest_failure(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Retry", repo_path=str(tmp_path))
+    item = WorkItem(id="failed-retry", project_id=1, title="修复", description="需求全文", status="failed", session_id="retry-session", error="第一次失败")
+    db.add_all([project, item])
+    db.flush()
+    db.add(ExecutionRun(id="failed-run", work_item_id=item.id, session_id=item.session_id, prompt="初始任务", status="failed"))
+    db.commit()
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    pi_workbench_service.retry_failed_item(item.id)
+    db.expire_all()
+    assert item.session_id == "retry-session"
+    prompt, _ = pi_workbench_service._execution_prompt(db, item, project, None)
+    assert "第一次失败" in prompt
+    assert "需求全文" not in prompt
+    item.status = "failed"
+    item.error = "第二次失败"
+    db.commit()
+    pi_workbench_service.retry_failed_item(item.id)
+    db.expire_all()
+    prompt, _ = pi_workbench_service._execution_prompt(db, item, project, None)
+    assert "第一次失败" not in prompt
+    assert "第二次失败" in prompt
 
 
 def test_stored_diagnosis_is_added_after_next_review_rejection(tmp_path, monkeypatch):
@@ -1338,7 +1503,10 @@ def test_stored_diagnosis_is_added_after_next_review_rejection(tmp_path, monkeyp
     assert needs_codex is False
     assert stored.status == "queued"
     assert "仍未通过" in stored.next_prompt
-    assert "先核对字段映射" in stored.next_prompt
+    assert "先核对字段映射" not in stored.next_prompt
+    prompt, diagnosis = pi_workbench_service._execution_prompt(db, stored, db.get(Project, stored.project_id), None)
+    assert "先核对字段映射" in prompt
+    assert diagnosis is not None
 
 
 def test_redmine_review_approval_resolves_issue(tmp_path, monkeypatch):
@@ -1441,7 +1609,10 @@ def test_redmine_review_approval_can_leave_issue_open(tmp_path, monkeypatch):
     assert "Redmine 保持原状态" in event.message
 
 
-def test_review_approval_commits_and_pushes_with_redmine_number(tmp_path):
+def test_review_approval_delegates_git_and_preserves_unrelated_staging(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+    from services.workbench_service import finish_git_delivery
+
     repo = tmp_path / "repo"
     remote = tmp_path / "remote.git"
     repo.mkdir()
@@ -1455,7 +1626,8 @@ def test_review_approval_commits_and_pushes_with_redmine_number(tmp_path):
     subprocess.run(["git", "commit", "-m", "initial"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
 
-    db = make_db()
+    factory = make_session_factory()
+    db = factory()
     project = create_project(db, ProjectCreate(name="Git Push", repo_path=str(repo)))
     item = WorkItem(id="item-git", project_id=project.id, title="修复制单按钮", external_id=217342, status="review")
     run = ExecutionRun(id="run-git", work_item_id=item.id, session_id="session-git", prompt="do it", status="success")
@@ -1465,12 +1637,57 @@ def test_review_approval_commits_and_pushes_with_redmine_number(tmp_path):
     add_event(db, item.id, "review_baseline", "已记录基线", {"repositories": [{"path": ".", "status": ""}]})
     db.commit()
     (repo / "README.md").write_text("after\n", encoding="utf-8")
+    (repo / "unrelated.txt").write_text("existing staged content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "unrelated.txt"], cwd=repo, check=True)
+    original_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    resolved = []
+    monkeypatch.setattr("services.workbench_service.resolve_issue", lambda *args: resolved.append(args))
 
     approve_review(
         db,
         item,
-        ReviewApprove(resolve_redmine=False, commit_and_push=True),
+        ReviewApprove(resolve_redmine=True, commit_and_push=True, hours=1.5),
     )
+    assert item.status == "queued"
+    assert review.status == "publishing"
+    assert resolved == []
+    assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip() == original_head
+    assert "#217342 修复制单按钮" in item.next_prompt
+    assert "git commit --only" in item.next_prompt
+    assert "不提交、不推送、不合并" not in item.next_prompt
+
+    started = []
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service.PiRuntime, "start", lambda runtime: started.append(runtime))
+    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pi_workbench_service, "capture_knowledge", lambda *args: None)
+    pi_workbench_service.start_work_item(item.id)
+    runtime = started[0]
+    assert runtime.prompt == item.next_prompt
+    assert runtime.review_baseline is None
+    assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="review_baseline").count() == 1
+    subprocess.run(["git", "commit", "--only", "-m", "#217342 修复制单按钮", "--", "README.md"], cwd=repo, check=True, capture_output=True)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    report = 'GIT_DELIVERY_RESULT=' + json.dumps({"repositories": [{"path": ".", "commit": head}]})
+    db.expire_all()
+    try:
+        finish_git_delivery(db, item, project, report)
+        assert False, "must not finish before push"
+    except ValueError as exc:
+        assert "远端尚未包含" in str(exc)
+    assert resolved == []
+    subprocess.run(["git", "push"], cwd=repo, check=True, capture_output=True)
+    runtime.final_text = report
+    try:
+        runtime._complete()
+    finally:
+        pi_workbench_service._remove_runtime(item.id, runtime)
+    db.expire_all()
+    assert resolved == [(217342, "已完成并验证：修复制单按钮", 1.5)]
+    assert review.status == "approved"
+    assert db.query(Review).filter_by(work_item_id=item.id).count() == 1
+    assert subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip() == "unrelated.txt"
+    assert subprocess.run(["git", "show", "--pretty=", "--name-only", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip() == "README.md"
 
     message = subprocess.run(
         ["git", "log", "-1", "--pretty=%s"], cwd=repo, check=True, capture_output=True, text=True
@@ -1487,7 +1704,7 @@ def test_review_approval_commits_and_pushes_with_redmine_number(tmp_path):
     assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="git_push_completed").count() == 1
 
 
-def test_review_approval_refuses_auto_commit_when_baseline_was_dirty(tmp_path):
+def test_review_approval_queues_agent_when_baseline_was_dirty(tmp_path):
     db = make_db()
     project = create_project(db, ProjectCreate(name="Dirty Baseline", repo_path=str(tmp_path)))
     item = WorkItem(id="item-dirty", project_id=project.id, title="修复任务", status="review")
@@ -1498,14 +1715,73 @@ def test_review_approval_refuses_auto_commit_when_baseline_was_dirty(tmp_path):
     add_event(db, item.id, "review_baseline", "已记录基线", {"repositories": [{"path": ".", "status": " M existing.py"}]})
     db.commit()
 
-    try:
-        approve_review(db, item, ReviewApprove(resolve_redmine=False, commit_and_push=True))
-        assert False, "expected dirty baseline rejection"
-    except ValueError as exc:
-        assert "任务启动前已有未提交改动" in str(exc)
+    approve_review(db, item, ReviewApprove(resolve_redmine=False, commit_and_push=True))
 
-    assert item.status == "review"
-    assert review.status == "pending"
+    assert item.status == "queued"
+    assert review.status == "publishing"
+    assert " M existing.py" in item.next_prompt
+    assert "保留无关文件的工作区和暂存状态" in item.next_prompt
+
+
+def test_git_delivery_failure_and_new_session_keep_authorized_prompt(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = create_project(db, ProjectCreate(name="Git Retry", repo_path=str(tmp_path)))
+    item = WorkItem(id="item-git-retry", project_id=project.id, title="提交重试", status="review", mode="change", session_id="session-git-retry", result_summary="原开发报告全文")
+    run = ExecutionRun(id="run-git-retry", work_item_id=item.id, session_id="session-git-retry", prompt="develop", status="success")
+    review = Review(id="review-git-retry", work_item_id=item.id, run_id=run.id, summary="原开发报告")
+    db.add_all([item, run, review])
+    db.flush()
+    add_event(db, item.id, "review_baseline", "已有暂存文件", {"repositories": [{"path": ".", "status": "A  existing.py"}]})
+    db.commit()
+    approve_review(db, item, ReviewApprove(resolve_redmine=False, commit_and_push=True))
+    authorized_prompt = item.next_prompt
+    started = []
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service.PiRuntime, "start", lambda runtime: started.append(runtime))
+    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
+    pi_workbench_service.start_work_item(item.id)
+    runtime = started[-1]
+    assert "原开发报告全文" not in runtime.prompt
+    assert "不提交、不推送”限制在本轮被用户授权覆盖" in runtime.prompt
+    runtime.final_text = "推送失败，未完成"
+    try:
+        runtime._complete()
+    finally:
+        pi_workbench_service._remove_runtime(item.id, runtime)
+    db.expire_all()
+    assert item.status == "failed"
+    assert review.status == "publishing"
+    assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="completed").count() == 0
+    assert db.query(Review).filter_by(work_item_id=item.id).count() == 1
+
+    pi_workbench_service.retry_failed_item(item.id)
+    pi_workbench_service.start_work_item(item.id)
+    runtime = started[-1]
+    try:
+        assert "原开发报告全文" not in runtime.prompt
+        assert "上轮失败原因：" in runtime.prompt
+        assert "避免重复提交" in runtime.prompt
+        assert "A  existing.py" in runtime.prompt
+        assert "GIT_DELIVERY_RESULT=" in runtime.prompt
+        runtime._fail("gateway connection error")
+    finally:
+        pi_workbench_service._remove_runtime(item.id, runtime)
+    db.expire_all()
+    assert item.status == "failed"
+    assert review.status == "publishing"
+    assert db.query(Review).filter_by(work_item_id=item.id).count() == 1
+
+    pi_workbench_service.restart_pi_in_new_session(item.id)
+    pi_workbench_service.start_work_item(item.id)
+    runtime = started[-1]
+    try:
+        assert runtime.prompt.startswith(authorized_prompt)
+        assert runtime.review_baseline is None
+    finally:
+        pi_workbench_service._remove_runtime(item.id, runtime)
 
 
 def test_review_approval_refuses_auto_commit_when_other_project_task_overlapped(tmp_path):
@@ -1716,11 +1992,14 @@ def test_knowledge_capture_resumes_completed_pi_session(tmp_path, monkeypatch):
 
     class Result:
         returncode = 0
-        stdout = "本次无值得沉淀的内容"
+        stdout = 'KNOWLEDGE_CAPTURE_RESULT={"status":"skipped","paths":[],"reason":"无长期价值"}'
         stderr = ""
 
     monkeypatch.setattr("services.pi_workbench_service.SessionLocal", factory)
     monkeypatch.setattr("services.pi_workbench_service._pi_executable", lambda: "pi")
+    settings = get_settings().model_copy(deep=True)
+    settings.workbench.knowledge_base_path = str(tmp_path / "vault")
+    monkeypatch.setattr("services.pi_workbench_service.get_settings", lambda: settings)
     monkeypatch.setattr(
         "services.pi_workbench_service.subprocess.run",
         lambda command, **kwargs: calls.append((command, kwargs)) or Result(),
@@ -1731,9 +2010,11 @@ def test_knowledge_capture_resumes_completed_pi_session(tmp_path, monkeypatch):
 
     assert calls[0][0][:5] == ["pi", "--print", "--session-id", "session-knowledge", "--approve"]
     assert calls[0][0][-1].startswith("/沉淀")
+    assert "未验证边界" in calls[0][0][-1]
+    assert "关键日志" in calls[0][0][-1]
     db = factory()
     kinds = [event.kind for event in db.query(TaskEvent).filter_by(work_item_id=item_id).all()]
-    assert kinds == ["knowledge_capture_started", "knowledge_capture_done"]
+    assert kinds == ["knowledge_capture_started", "knowledge_capture_skipped"]
 
 
 def _knowledge_capture_fixture(factory, tmp_path, suffix):
@@ -1754,18 +2035,29 @@ def _knowledge_capture_fixture(factory, tmp_path, suffix):
     return item_id
 
 
-def test_knowledge_capture_nonzero_exit_with_output_counts_as_done(tmp_path, monkeypatch):
+def test_knowledge_capture_nonzero_exit_with_verified_material_counts_as_done(tmp_path, monkeypatch):
     factory = make_session_factory()
     item_id = _knowledge_capture_fixture(factory, tmp_path, "exit-ok")
 
     class Result:
         returncode = 1
-        stdout = "已新增 1 篇 innolight 实例域素材，查重通过。"
+        stdout = 'KNOWLEDGE_CAPTURE_RESULT={"status":"written","paths":["raw/demo/proof.md"],"reason":"已验证结论"}'
         stderr = ""
 
     monkeypatch.setattr("services.pi_workbench_service.SessionLocal", factory)
     monkeypatch.setattr("services.pi_workbench_service._pi_executable", lambda: "pi")
-    monkeypatch.setattr("services.pi_workbench_service.subprocess.run", lambda command, **kwargs: Result())
+    settings = get_settings().model_copy(deep=True)
+    root = tmp_path / "vault"
+    settings.workbench.knowledge_base_path = str(root)
+    monkeypatch.setattr("services.pi_workbench_service.get_settings", lambda: settings)
+
+    def run(command, **kwargs):
+        page = root / "raw" / "demo" / "proof.md"
+        page.parent.mkdir(parents=True)
+        page.write_text(f"# 实证\n来源：工作台任务 {item_id}\n## 证据\n已验证", encoding="utf-8")
+        return Result()
+
+    monkeypatch.setattr("services.pi_workbench_service.subprocess.run", run)
     from services.pi_workbench_service import capture_knowledge
 
     capture_knowledge(item_id)
@@ -1773,7 +2065,8 @@ def test_knowledge_capture_nonzero_exit_with_output_counts_as_done(tmp_path, mon
     db = factory()
     event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_capture_done").one()
     assert "退出码 1" in event.message
-    assert "已新增 1 篇" in event.message
+    assert "新增 1 篇" in event.message
+    assert json.loads(event.payload)["paths"] == ["raw/demo/proof.md"]
     assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="knowledge_capture_failed").count() == 0
 
 

@@ -134,7 +134,8 @@ def read_item_knowledge(item_id: str, payload: KnowledgeReadRequest, db: Session
         item.id,
         "knowledge_read",
         f"已读取知识页：{result['path']}",
-        {"run_id": run_id, "actor": payload.actor, "path": result["path"], "section": payload.section},
+        {"run_id": run_id, "actor": payload.actor, "path": result["path"], "section": payload.section,
+         "read_hash": result["read_hash"], "truncated": result["truncated"]},
     )
     db.commit()
     return result
@@ -150,12 +151,36 @@ def adopt_item_knowledge(item_id: str, payload: KnowledgeAdoptRequest, db: Sessi
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if path not in _knowledge_read_paths(db, item.id, actor="main"):
         raise HTTPException(status_code=400, detail="只能标记本人已通过 knowledge_read 读取的知识页；探查子代理的读取不算数")
+    reads = db.query(TaskEvent).filter(TaskEvent.work_item_id == item.id, TaskEvent.kind == "knowledge_read").order_by(TaskEvent.id.desc()).all()
+    for read_event in reads:
+        evidence = _event_payload(read_event.payload or "")
+        if evidence.get("path") != path or evidence.get("actor", "main") != "main":
+            continue
+        if payload.section and evidence.get("section") not in (None, payload.section):
+            continue
+        if payload.section and evidence.get("section") is None and evidence.get("truncated"):
+            continue
+        if payload.read_hash and evidence.get("read_hash") != payload.read_hash:
+            continue
+        if evidence.get("read_hash"):
+            break
+    else:
+        raise HTTPException(status_code=400, detail="缺少对应章节或版本的本人读取记录，请重新 knowledge_read")
+    section = payload.section or evidence.get("section")
+    try:
+        current = read_knowledge(path, section)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if current["read_hash"] != evidence["read_hash"]:
+        raise HTTPException(status_code=400, detail="知识页在读取后已变化，请重新 knowledge_read 后再采用")
     add_event(
         db,
         item.id,
         "knowledge_adopted",
         f"已采用知识页：{path}",
-        {"run_id": run_id, "path": path, "reason": payload.reason},
+        {"run_id": run_id, "path": path, "reason": payload.reason, "section": section,
+         "read_hash": evidence["read_hash"], "read_event_id": read_event.id,
+         "read_truncated": evidence.get("truncated", False)},
     )
     db.commit()
     return {"success": True}
@@ -197,7 +222,7 @@ def report_item_knowledge_scout(item_id: str, payload: KnowledgeScoutReport, db:
 def item_knowledge_context(item_id: str, db: Session = Depends(get_db)) -> dict:
     item, _ = _knowledge_item(item_id, db)
     read_paths: list[str] = []
-    adopted_reasons: dict[str, str] = {}
+    adopted: dict[str, dict] = {}
     for event in db.query(TaskEvent).filter(TaskEvent.work_item_id == item.id, TaskEvent.kind.in_(["knowledge_read", "knowledge_adopted"])).order_by(TaskEvent.id).all():
         data = _event_payload(event.payload or "")
         path = str(data.get("path") or "")
@@ -207,8 +232,10 @@ def item_knowledge_context(item_id: str, db: Session = Depends(get_db)) -> dict:
             if path not in read_paths:
                 read_paths.append(path)
         else:
-            adopted_reasons[path] = str(data.get("reason") or "")
-    return {"read_paths": read_paths, "adopted": [{"path": path, "reason": reason} for path, reason in adopted_reasons.items()]}
+            adopted[path] = {"path": path, "reason": str(data.get("reason") or ""),
+                             "section": data.get("section"), "read_hash": data.get("read_hash"),
+                             "read_event_id": data.get("read_event_id")}
+    return {"read_paths": read_paths, "adopted": list(adopted.values())}
 
 
 def _scout_query_count(db: Session, item_id: str, run_id: str | None) -> int:
@@ -379,5 +406,6 @@ def approve_work_item(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RedmineError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    background_tasks.add_task(capture_knowledge, item.id)
+    if item.status == "done":
+        background_tasks.add_task(capture_knowledge, item.id)
     return {"success": True}

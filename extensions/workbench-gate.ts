@@ -28,9 +28,9 @@ async function knowledgeRequest(path: string, body: Record<string, unknown>) {
 }
 
 const SCOUT_TIMEOUT_MS = 6 * 60 * 1000;
-// 探查降档（用户拍板 2026-09-02）：只读探查用 luna；luna 不在 gateway-fallback 降级链内，
+// 只读知识探查固定使用 luna；gateway-fallback 按知识探查角色隔离，
 // 网关持续失败时 scout 直接失败并提示主代理改用 knowledge_search 直查，不切档
-const SCOUT_MODEL = "s2a/gpt-5.6-luna";
+const SCOUT_MODEL = "s2a/gpt-6-luna";
 // 止损（2026-09-03）：回合上限管不住并发查询量（实测单次探查 38 连查），按查询次数设预算并对
 // 连续低产出熔断。scout 每次探查独立 spawn 子进程，下面的模块级状态天然就是单次探查作用域。
 const SCOUT_SEARCH_BUDGET = 12;
@@ -264,7 +264,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "knowledge_read",
 		label: "读取知识原文",
-		description: "读取 wiki/ 下的知识页或指定章节。关键规则、风险操作和最终采用的结论必须回读原文。",
+		description: "读取 wiki/ 下的知识页或指定章节。",
 		parameters: Type.Object({
 			path: Type.String({ description: "知识页相对路径，例如 wiki/_fuyun/表模型写入.md" }),
 			section: Type.Optional(Type.String({ description: "可选的 Markdown 标题，不含 #" })),
@@ -286,6 +286,8 @@ export default function workbenchGate(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			path: Type.String({ description: "已通过 knowledge_read 读取的知识页路径" }),
 			reason: Type.String({ description: "该页对当前任务产生的具体影响" }),
+			section: Type.Optional(Type.String({ description: "采用的 Markdown 章节标题，不含 #" })),
+			read_hash: Type.Optional(Type.String({ description: "knowledge_read 返回的 read_hash，用于关联实际读过的版本" })),
 		}),
 		async execute(_toolCallId, params) {
 			try {
@@ -301,7 +303,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 		name: "knowledge_scout",
 		label: "知识库探查",
 		description:
-			"把开放性问题（既有约定、已知坑、同类改动先例）交给探查子代理：它在知识库里搜索并回读原文，返回结论与证据页，耗时约 3-6 分钟。已知实体锚点（表名/编码/接口名）请直接用 knowledge_search。采用探查结论前必须自己用 knowledge_read 回读证据页原文。",
+			"把开放性问题（既有约定、已知坑、同类改动先例）交给探查子代理：它在知识库里搜索并回读原文，返回结论与证据页，耗时约 3-6 分钟。已知实体锚点（表名/编码/接口名）请直接用 knowledge_search。",
 		parameters: Type.Object({
 			question: Type.String({ description: "要探查的具体问题" }),
 			domains: Type.Optional(Type.Array(Type.String({ description: "可选知识域目录名，例如 _fuyun 或客户实例域" }))),

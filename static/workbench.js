@@ -311,8 +311,8 @@ function knowledgeUsageHtml(record) {
   const queryHtml = queries.length
     ? `<ul>${queries.map((query) => `<li>查询：${escapeHtml(query.question || "")} <small>返回 ${(query.sources || []).length} 条</small><ul>${(query.sources || []).map((source) => `<li><code>${escapeHtml(source.path || "")}</code> <small>${escapeHtml(source.match_reason || "")}</small></li>`).join("")}</ul></li>`).join("")}</ul>`
     : scouts.length ? "" : "<p>本任务尚未查询知识库。</p>";
-  const readHtml = reads.length ? `<p>已读：${reads.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>`).join("、")}</p>` : "";
-  const adoptedHtml = adopted.length ? `<p>已采用：${adopted.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>（${escapeHtml(entry.reason || "")}）`).join("、")}</p>` : "";
+  const readHtml = reads.length ? `<p>已读：${reads.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>${entry.section ? ` #${escapeHtml(entry.section)}` : ""}`).join("、")}</p>` : "";
+  const adoptedHtml = adopted.length ? `<p>已采用：${adopted.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>${entry.section ? ` #${escapeHtml(entry.section)}` : ""}（${escapeHtml(entry.reason || "")}）`).join("、")}</p>` : "";
   return `<section class="detail-section"><h3>知识查询轨迹</h3><div class="summary-box">${scoutHtml}${queryHtml}${readHtml}${adoptedHtml}</div></section>`;
 }
 
@@ -578,7 +578,7 @@ async function handleAction(target) {
     const commitAndPush = $("#commitAndPush")?.checked ?? false;
     const hours = $("#resolutionHours")?.value;
     await request(`/api/workbench/items/${target.dataset.id}/review/approve`, { method: "POST", body: JSON.stringify({ resolution_notes: $("#resolutionNotes")?.value || "", hours: resolveRedmine && hours ? Number(hours) : null, resolve_redmine: resolveRedmine, commit_and_push: commitAndPush }) });
-    showToast(commitAndPush ? "代码已提交并推送，任务完成" : (resolveRedmine ? "复核已通过，任务完成" : "任务已完成，Redmine 保持原状态"));
+    showToast(commitAndPush ? "已交给 Agent 提交并推送，请查看执行进度" : (resolveRedmine ? "复核已通过，任务完成" : "任务已完成，Redmine 保持原状态"));
   } else if (target.dataset.redmineRetry) {
     await request(`/api/workbench/items/${target.dataset.redmineRetry}/redmine/retry`, { method: "POST", body: "{}" });
     showToast("Redmine 已同步，任务完成");

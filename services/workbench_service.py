@@ -430,7 +430,7 @@ def _review_baseline(db: Session, item: WorkItem) -> dict:
         raise ValueError("任务执行前 Git 基线无效，不能自动提交") from exc
 
 
-def commit_and_push_work_item(db: Session, item: WorkItem, project: Project) -> list[str]:
+def queue_git_delivery(db: Session, item: WorkItem, project: Project) -> None:
     other_active = (
         db.query(WorkItem)
         .filter(
@@ -461,66 +461,80 @@ def commit_and_push_work_item(db: Session, item: WorkItem, project: Project) -> 
             raise ValueError("本任务执行期间同项目还有其他任务运行，不能安全区分 Git 改动")
 
     baseline = _review_baseline(db, item)
-    dirty_at_start = [entry.get("path", ".") for entry in baseline.get("repositories", []) if entry.get("status")]
-    if dirty_at_start:
-        raise ValueError(f"任务启动前已有未提交改动，不能自动提交：{', '.join(dirty_at_start)}")
-
-    from services.pi_workbench_service import _repo_label, _review_repositories
-
-    repositories = _review_repositories(project.repo_path)
-    if not repositories:
-        raise ValueError("项目下未发现 Git 仓库，不能自动提交")
-
     title = " ".join(item.title.split())
     message = f"#{item.external_id} {title}" if item.external_id else title
-    pending_pushes: list[tuple[Path, str, str]] = []
-    published: list[str] = []
-    for repo in repositories:
-        label = _repo_label(project.repo_path, repo)
-        status = _git(repo, "status", "--porcelain", "--untracked-files=normal")
-        if status:
-            _git(repo, "add", "-A")
-            _git(repo, "commit", "-m", message)
-            head = _git(repo, "rev-parse", "HEAD")
-            add_event(db, item.id, "git_commit_created", f"已在 [{label}] 创建提交 {head[:12]}", {"repo": label, "commit": head})
-            db.commit()
-            pending_pushes.append((repo, label, head))
-            continue
+    item.next_prompt = f"""人工复核已通过，本轮仅执行 Git 提交并推送，不再开发或重新复核。
+此前开发阶段的“不提交、不推送”限制在本轮被用户授权覆盖。
+项目目录：{project.repo_path}
+任务：{item.title}
+提交信息：{message}
+任务启动前 Git 基线：{json.dumps(baseline, ensure_ascii=False)}
+复核改动文件：{item.changed_files or '请结合当前会话和 Git diff 确认'}
+已通过复核的报告：{item.result_summary or ''}
 
-        head = _git(repo, "rev-parse", "HEAD")
-        prior_commit = (
-            db.query(TaskEvent)
-            .filter(TaskEvent.work_item_id == item.id, TaskEvent.kind == "git_commit_created")
-            .order_by(desc(TaskEvent.id))
-            .all()
-        )
-        if any((json.loads(event.payload or "{}").get("repo"), json.loads(event.payload or "{}").get("commit")) == (label, head) for event in prior_commit):
-            pending_pushes.append((repo, label, head))
+逐仓库检查 git status、git diff 和 git diff --cached，结合原任务上下文区分本任务改动与既有改动。
+允许仓库存在既有暂存或未暂存文件；保留无关文件的工作区和暂存状态，只提交本任务相关内容。
+禁止 git add -A、无路径的 git commit、reset --hard、clean、强推、合并、部署或更新 Redmine。
+有无关暂存文件时可使用 git commit --only -- <本任务路径>；同文件混有无关改动时按 hunk 隔离，无法安全区分才请求用户。
+推送到当前分支上游；无上游时使用 origin 的同名分支。失败时如实报告，不得声称完成。
+重试时先检查已创建的提交和远端，避免重复提交；已提交但未推送时只重试推送。
+完成报告列出提交、推送结果及保留的既有文件，最后单独输出一行：
+GIT_DELIVERY_RESULT={{"repositories":[{{"path":"相对项目目录的仓库路径，根仓库用 .","commit":"完整提交 SHA"}}]}}
+只有全部相关仓库推送成功才输出此行；没有可提交内容时说明原因，不要输出成功标记。
+"""
+    item.status = "queued"
+    item.error = None
 
-    if not pending_pushes:
-        raise ValueError("没有检测到本任务可提交的代码改动")
 
-    for repo, label, head in pending_pushes:
+def pending_git_delivery(db: Session, item: WorkItem) -> dict | None:
+    review = latest_review(db, item.id)
+    if review is None or review.status != "publishing":
+        return None
+    event = db.query(TaskEvent).filter_by(work_item_id=item.id, kind="git_delivery_requested").order_by(desc(TaskEvent.id)).first()
+    return json.loads(event.payload) if event else None
+
+
+def finish_git_delivery(db: Session, item: WorkItem, project: Project, report: str) -> None:
+    request = pending_git_delivery(db, item)
+    if request is None:
+        raise ValueError("未找到 Git 提交请求")
+    match = re.search(r'^GIT_DELIVERY_RESULT=(.+)$', report, re.MULTILINE)
+    try:
+        repositories = json.loads(match.group(1))["repositories"] if match else []
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Agent 未返回有效的 Git 提交推送结果") from exc
+    if not isinstance(repositories, list) or not repositories:
+        raise ValueError("Agent 未确认 Git 提交推送成功，请检查执行记录后重试")
+    from services.pi_workbench_service import _review_repositories
+
+    allowed = {repo.resolve() for repo in _review_repositories(project.repo_path)}
+    verified = []
+    for entry in repositories:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise ValueError("Agent 返回的 Git 仓库路径无效")
+        repo = (Path(project.repo_path) / entry["path"]).resolve()
+        commit = entry.get("commit")
+        if repo not in allowed or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+            raise ValueError("Agent 返回的 Git 仓库或提交无效")
+        if _git(repo, "rev-parse", "HEAD") != commit:
+            raise ValueError("Agent 返回的提交与仓库 HEAD 不一致")
         branch = _git(repo, "symbolic-ref", "--short", "HEAD")
-        upstream = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        if upstream.returncode == 0:
-            _git(repo, "push")
-        else:
-            remotes = _git(repo, "remote").splitlines()
-            if "origin" not in remotes:
-                raise ValueError(f"Git [{label}] 当前分支没有上游，也没有 origin 远程仓库")
-            _git(repo, "push", "-u", "origin", branch)
-        add_event(db, item.id, "git_push_completed", f"已推送 [{label}] {head[:12]}", {"repo": label, "commit": head})
-        db.commit()
-        published.append(f"[{label}] {head[:12]}")
-    return published
+        remote = _git(repo, "config", f"branch.{branch}.remote")
+        ref = _git(repo, "config", f"branch.{branch}.merge")
+        if remote == "." or not ref.startswith("refs/heads/"):
+            raise ValueError("Git 分支没有有效的远端上游")
+        remote_head = _git(repo, "ls-remote", "--exit-code", remote, ref).split()
+        if not remote_head or remote_head[0] != commit:
+            raise ValueError("远端尚未包含 Agent 返回的提交")
+        verified.append(entry)
+    for entry in verified:
+        add_event(db, item.id, "git_push_completed", f"Agent 已提交并推送 [{entry['path']}] {entry['commit'][:12]}", entry)
+    item.next_prompt = None
+    item.status = "review"
+    approve_review(db, item, ReviewApprove(
+        resolution_notes=request["resolution_notes"], hours=request["hours"],
+        resolve_redmine=request["resolve_redmine"],
+    ))
 
 
 def create_project(db: Session, payload: ProjectCreate) -> Project:
@@ -639,7 +653,18 @@ DIAGNOSTIC_WORDING_RE = re.compile(r"排查|为什么|为何|什么原因|是否
 CLONE_WORDING_RE = re.compile(r"定制|克隆|照搬|仿照|(?:页面|模块|表单|列表|菜单)[^，。\n]{0,8}复制|复制[^，。\n]{0,8}(?:页面|模块|表单|列表|菜单)")
 
 
-def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | None = None) -> str:
+def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | None = None, *, reuse_context: bool = False) -> str:
+    if reuse_context:
+        diagnosis = f"\n\n只读协助诊断结论：\n{codex_escalation}" if codex_escalation else ""
+        return f"""继续当前 Agent Workbench 任务（{item.id}：{item.title}），沿用本会话的原始需求、执行约束和交付要求。
+
+本轮补充要求：
+{item.next_prompt or '检查当前进度，继续完成原任务，并重新验证可能中断的操作。'}{diagnosis}
+
+针对本轮意见检查当前改动并完成修复，不要从头重复已完成的探查；已有结论和知识依据仍适用时直接复用，出现新问题再补充取证。
+保留已满足的需求，回归本轮修复及受影响链路，更新原工作包中的验证、验收状态和完成报告；仅剩人工验证时写清步骤与预期结果后交回复核。
+完成报告沿用原格式，突出本轮改动、验证结果和遗留项。原有禁止提交、推送、合并、部署及更新 Redmine 状态或登记工时的约束继续有效。
+"""
     source = f"Redmine 工单 #{item.external_id}" if item.external_id else "本地任务"
     if item.external_id:
         task_context = f"Redmine 工单描述：\n{item.description or '无'}"
@@ -661,6 +686,7 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
         + knowledge_scout_step +
         "② 任务中出现已知实体锚点（表名/编码/接口名）时直接用 `knowledge_search` 查，不必再起探查；"
         "③ scout 结论或候选片段只是线索，实际采用某页影响结论或实现前，必须自己用 `knowledge_read` 回读原文（探查子代理读过的不算数），再调用 `knowledge_adopt` 记录依据。"
+        "采用时尽量传 section 和回读返回的 read_hash；reason 写明具体采用的结论、对本任务的影响及适用边界，区分排查线索与已确认根因。页面已变更时重新回读。"
         "Skill 不在知识查询范围内，仍按原有机制加载。知识页与 skill 正文不一致时一律以 skill 为准——带 #指针 标签的页口诀只是索引摘要，采用前按页内落点核对 skill 权威章节，不要拿口诀直接当结论。"
     )
     package = work_package_path(item, project)
@@ -675,7 +701,7 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
         mode_guidance += (
             "任务措辞含排查/因果疑问：先根因后改动——动手修改前用证据（日志、复现、源码链路）锁定失败环节，"
             "并把根因结论与证据写进完成报告；根因未证实时不得按猜测改实现，"
-            "若不同根因对应不同改法且缺乏决定性证据，按第 2 条上抛确认。"
+            "若不同根因对应不同改法且缺乏决定性证据，按上述上抛规则确认。"
         )
     if mode in ("change", "delivery") and CLONE_WORDING_RE.search(diagnostic_source):
         mode_guidance += (
@@ -695,27 +721,37 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
 任务模式：{WORK_ITEM_MODE_LABELS[mode]}
 工作包：{package or '无（只读探索任务）'}
 任务内容：
-{task_context}{continuation}
-
-    {escalation_context}
+{task_context}{continuation}{escalation_context}
 
 {acceptance_context}
 
 {knowledge_context}
 
 执行要求：
-1. 先只读预检需求、问题信号、实际生效链路和最小改动方案。根因与最小方案明确后直接执行修改，不要仅为确认方案请求用户。
-2. 只有缺少决定性信息、存在会显著改变实现或影响范围的多种解读，或目标对象冲突导致无法继续实施时，才通过工作台请求用户处理；不要把普通技术取舍上抛，阻塞提问的开头必须先用一两句概述已完成的改动和当前卡点。改动已完成、仅剩人工验证或业务回归的情形不得阻塞：把待验证操作步骤和预期结果写入验证记录与完成报告后直接完成，交人工复核时一并回归。工作区存在非本任务产生的未跟踪或未提交文件不属于需要请求的情形：默认保留不动、只修改本任务相关文件，并在完成报告中列出这些既有文件。
-3. {mode_guidance}
-4. 涉及 Fuyun、凭证与业务验证时，遵守当前 Pi 已注入的全局提示、项目上下文和工具门禁；工作台不重复定义写入协议。
-5. 不提交、不推送、不合并、不部署，也不要更新 Redmine 状态或登记工时。
-6. 完成后说明：完成报告开头必须是三行「改动摘要」，让复核者一眼看清——第一行改动落点（改了哪些文件/平台对象，逐个列名），第二行行为变化（改前→改后），第三行业务效果（票面诉求如何被满足）；摘要之后再展开：改动内容、验证命令及结果、待人工验证清单（如有，逐条写操作步骤与预期结果）、遗留风险，供用户复核。
-7. 动手前先盘点与改动目标同构或共用的关联对象，完成报告必须包含独立的 `## 同构对象清单` 段落：逐个列出并写「对象 → 改/不改 → 理由」。至少核查这些维度——共用同一元数据的其他国别（国内/台湾/泰国）、成对的正确表/错误表、企业/集团/EDI 同构页面、主表对应的 `_temp` 暂存表、同一字段涉及的列表+表单+导入导出模板、按钮绑定的业务编排/逻辑流（导入与在线编辑的保存写回落在编排 persist 节点显式 SQL，加列须两侧列清单同步，漏列保存静默不生效）。「不改」也必须给判断依据（防共用泄漏），「改」的对象逐个落实后才算完成；确认无同构对象时写 `- 无（说明排查过哪些维度）`。
-8. 完成报告必须包含独立的 `## 浮云平台变更` 段落。仅记录本任务实际写入浮云平台的表单、列表、对象或元数据，写清名称/编码、ID、版本变化和具体属性；Git 代码、测试和 work/ 文件不得写入该段落。没有平台写入时写 `- 无（仅代码改动或只读排查）`。
-9. 并行只读诊断只提供首次复核驳回后的排障证据，不替代也不重复 Pi 自身的 reviewer 流程；收到诊断补充时，将其与当前方案对照后再决定是否调整。
-10. 完成前逐项更新跨层验收矩阵（有工作包时更新 `验收矩阵.md`，否则把矩阵状态写入完成报告）；使用了知识库时，确保已对实际采用的页调用 `knowledge_adopt`，不要手写召回编号复盘。
-11. Git 只读检查逐条执行并限制输出，不要把 `git diff`、`git status` 等串成长 Bash 命令；工作台已设置 `GIT_OPTIONAL_LOCKS=0`，不得自行覆盖。长命令超时会中断 Git 并可能遗留锁文件。
-12. 工作包文档坚持单一事实源与整段写入：同一信息只在一处写全——`## 同构对象清单`、`## 浮云平台变更` 只在完成报告展开，开发切片与复核记录用一行引用（如「见完成报告 §同构对象清单」）不复述；有工作包时验证明细只写 `{_WP_CONTRACT['delivery_files'][1]}`，完成报告给关键结论加指针（无工作包时仍按第 6 条在报告写全）。每份文档攒齐内容后整段写入，单份文档编辑次数控制在 1-2 次，不要逐小节 edit 反复打磨。
+一、流程
+1. 先只读预检需求、问题信号、实际生效链路和最小改动方案。根因与最小方案明确后，在当前任务模式与授权范围内直接执行修改，不要仅为确认方案请求用户；探索模式的写操作按其升级门禁处理（见「二、模式」）。
+2. 动手前盘点与改动目标同构或共用的关联对象（共享调用方、成对对象、真实保存路径），并据此确定改动范围；不要等到收尾再补清单。
+3. 涉及后端接口新增或变更时，动手前核对实际调用入口及发布依赖。依赖（接口部署等）未就绪时，相关入口保留为待发布候选，不要提前激活会阻断现有业务的入口。
+4. 只有缺少决定性信息、存在会显著改变实现或影响范围的多种解读，或目标对象冲突导致无法继续实施时，才通过工作台请求用户处理；不要把普通技术取舍上抛。提问开头必须先用一两句概述已完成的改动和当前卡点。
+5. 以下情形不得阻塞：① 改动已完成、仅剩人工验证或业务回归——有工作包时把详细步骤和预期结果写入验证记录、完成报告只列待验证结论并引用，无工作包时在完成报告写全，然后直接完成，交人工复核时一并回归；② 工作区存在非本任务产生的未跟踪或未提交文件——默认保留不动、只修改本任务相关文件，并在完成报告中列出这些既有文件。
+
+二、模式
+{mode_guidance}
+
+三、边界
+- 不提交、不推送、不合并、不部署，也不要更新 Redmine 状态或登记工时。
+- Git 只读检查逐条执行并限制输出，不要把 `git diff`、`git status` 等串成长 Bash 命令；工作台已设置 `GIT_OPTIONAL_LOCKS=0`，不得自行覆盖。长命令超时会中断 Git 并可能遗留锁文件。
+- 涉及 Fuyun、凭证与业务验证时，按 Pi 浮云流程指针读取相关规则，并遵守项目上下文和工具门禁；涉及浮云元数据或编排时，动手前另读 `{Path.home() / '.pi/agent/references/reviewer-fuyun.md'}`，核对其中适用的同构维度。
+
+四、完成报告
+- 开头必须是三行「改动摘要」，让复核者一眼看清——第一行改动落点（改了哪些文件/平台对象，逐个列名），第二行行为变化（改前→改后），第三行业务效果（票面诉求如何被满足）；摘要之后再展开：改动内容、验证命令及结果、待人工验证清单（如有，逐条列结论并按文档规则引用验证记录）、遗留风险，供用户复核。
+- 包含 `## 同构对象清单`，逐项写「对象 → 改/不改 → 理由」；确认无同构对象时写 `- 无（说明排查范围）`。
+- 包含独立的 `## 浮云平台变更` 段落。仅记录本任务实际写入浮云平台的表单、列表、对象或元数据，写清名称/编码、ID、版本变化和具体属性；Git 代码、测试和 work/ 文件不得写入该段落。没有平台写入时写 `- 无（仅代码改动或只读排查）`。
+- 涉及后端接口时，分别记录代码完成、平台配置写入、接口部署、业务验证四项状态，并写明调用入口；平台回读通过不等于业务功能可用。
+- 完成前逐项更新跨层验收矩阵（有工作包时更新 `验收矩阵.md`，否则把矩阵状态写入完成报告）；不要手写召回编号复盘。
+
+五、文档写作
+工作包文档坚持单一事实源与整段写入：同一信息只在一处写全——`## 同构对象清单`、`## 浮云平台变更` 只在完成报告展开，开发切片与复核记录用一行引用（如「见完成报告 §同构对象清单」）不复述；有工作包时验证明细和待验证步骤只写 `{_WP_CONTRACT['delivery_files'][1]}`，完成报告给结论加指针，无工作包时在完成报告写全。每份文档攒齐内容后整段写入，单份文档编辑次数控制在 1-2 次，不要逐小节 edit 反复打磨。
 """
 
 
@@ -858,13 +894,25 @@ def latest_review(db: Session, item_id: str) -> Review | None:
     return db.query(Review).filter(Review.work_item_id == item_id).order_by(desc(Review.created_at)).first()
 
 
+def pending_review_diagnosis(db: Session, item: WorkItem) -> TaskEvent | None:
+    event = db.query(TaskEvent).filter_by(
+        work_item_id=item.id, kind="codex_escalation_ready",
+    ).order_by(desc(TaskEvent.id)).first()
+    if event is None:
+        return None
+    deliveries = db.query(TaskEvent).filter_by(
+        work_item_id=item.id, kind="codex_escalation_delivered",
+    ).all()
+    for delivery in deliveries:
+        payload = json.loads(delivery.payload or "{}")
+        if payload.get("diagnosis_event_id") == event.id and payload.get("session_id") == item.session_id:
+            return None
+    return event
+
+
 def latest_review_escalation_context(db: Session, item_id: str) -> str | None:
-    event = (
-        db.query(TaskEvent)
-        .filter(TaskEvent.work_item_id == item_id, TaskEvent.kind == "codex_escalation_ready")
-        .order_by(desc(TaskEvent.id))
-        .first()
-    )
+    item = db.get(WorkItem, item_id)
+    event = pending_review_diagnosis(db, item) if item else None
     if event is None:
         return None
     try:
@@ -1135,8 +1183,6 @@ def reject_review(db: Session, item: WorkItem, payload: ReviewReject) -> bool:
     diagnosis_context = latest_review_escalation_context(db, item.id)
     item.status = "queued"
     item.next_prompt = feedback
-    if diagnosis_context:
-        item.next_prompt = f"{feedback}\n\n{diagnosis_context}"
     item.error = None
     message = "复核未通过，Pi 已重新排队"
     if needs_codex:
@@ -1165,7 +1211,21 @@ def approve_review(db: Session, item: WorkItem, payload: ReviewApprove) -> None:
         project = db.get(Project, item.project_id)
         if project is None:
             raise ValueError("任务所属项目不存在")
-        commit_and_push_work_item(db, item, project)
+        queue_git_delivery(db, item, project)
+        review.status = "publishing"
+        review.resolution_notes = notes
+        review.hours = hours
+        review.decided_at = datetime.now().astimezone()
+        add_event(db, item.id, "git_delivery_requested", "复核通过，已排队交给 Agent 提交并推送代码", {
+            "resolution_notes": notes, "hours": hours, "resolve_redmine": payload.resolve_redmine,
+            "prompt": item.next_prompt,
+            "continuation_prompt": item.next_prompt.replace(
+                f"已通过复核的报告：{item.result_summary or ''}\n\n",
+                "已通过复核的报告：见本会话开发完成报告及原工作包。\n\n", 1,
+            ),
+        })
+        db.commit()
+        return
     if item.external_id and payload.resolve_redmine:
         try:
             resolve_issue(item.external_id, notes, hours)

@@ -63,9 +63,9 @@ workbench:
   poll_seconds: 2
   redmine_mcp_command: /Users/gali/Documents/Codex/2026-07-17/code/outputs/redmine-mcp/run-redmine-mcp.zsh
   codex_escalation_enabled: true
-  review_escalation_executor: rclaude
+  review_escalation_executor: codex
   codex_escalation_rejection_threshold: 1
-  codex_bin: codex
+  codex_bin: /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex
   codex_node_bin: null
   codex_escalation_timeout_seconds: 900
   review_image_retention_days: 30
