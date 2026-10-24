@@ -16,6 +16,7 @@ from sqlalchemy import desc, update
 
 from contracts import CONTRACT, CONTRACT_PATH
 from database.session import SessionLocal
+from services.task_result_service import record_task_result
 from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
 from services.codex_scout_service import review_escalation_label, run_review_escalation as run_codex_escalation_diagnosis
@@ -45,6 +46,7 @@ _GATEWAY_FAILURE_MARKERS = (
     "503",
     "504",
     "429",
+    "overloaded",
 )
 _WORKBENCH_MODE_CHANGE_NOTIFICATION = CONTRACT["notifications"]["mode_change"]
 _TEST_DIRECTORIES = {"test", "tests", "__tests__"}
@@ -530,10 +532,12 @@ class PiRuntime:
         self.final_text = ""
         self.last_error = ""
         self.gateway_failures: list[str] = []
+        self.last_message_error = ""
         self.settled = False
         self.restarting = False
         self.work_package_cleanup_requested = False
         self.review_baseline: dict | None = None
+        self.reviewer_calls: set[str] = set()
 
     def start(self) -> None:
         command = [
@@ -697,13 +701,47 @@ class PiRuntime:
         if event_type == "tool_execution_start":
             tool_name = str(event.get("toolName") or "tool")
             self._event("tool", f"正在执行 {tool_name}")
+            args = event.get("args") or {}
+            requests = [args, *args.get("tasks", []), *args.get("chain", [])]
+            if tool_name == "subagent" and any(request.get("agent") == "reviewer" for request in requests):
+                call_id = str(event.get("toolCallId") or "")
+                self.reviewer_calls.add(call_id)
+                self._event("reviewer_started", "独立复核已启动", {"run_id": self.run_id, "tool_call_id": call_id})
+            return
+        if event_type == "tool_execution_end":
+            call_id = str(event.get("toolCallId") or "")
+            if call_id not in self.reviewer_calls:
+                return
+            self.reviewer_calls.discard(call_id)
+            result = event.get("result") or {}
+            text = "\n".join(part.get("text", "") for part in result.get("content", []) if part.get("type") == "text")
+            reviewer = next((row for row in (result.get("details") or {}).get("results", []) if row.get("agent") == "reviewer"), None)
+            failed = event.get("isError")
+            if reviewer:
+                messages = [message for message in reviewer.get("messages", []) if message.get("role") == "assistant"]
+                content = messages[-1].get("content", []) if messages else []
+                text = "\n".join(filter(None, [reviewer.get("errorMessage"), reviewer.get("stderr"), *[part.get("text", "") for part in content if part.get("type") == "text"]]))
+                failed = reviewer.get("exitCode") != 0 or reviewer.get("stopReason") in {"error", "aborted"}
+            if "门禁拦截" in text:
+                status = "blocked"
+            elif re.search(r"timed out|timeout|超时", text, re.I) and failed:
+                status = "timeout"
+            elif failed or not all(axis in text.lower() for axis in ("standards", "spec")) or not re.search(r"^REVIEW_STATUS=completed\s*$", text, re.M):
+                status = "failed"
+            else:
+                status = "completed"
+            labels = {"blocked": "被门禁拒绝", "timeout": "超时，未完成", "failed": "失败或结论不完整", "completed": "已返回 Standards 与 Spec 结论"}
+            self._event(f"reviewer_{status}", f"独立复核{labels[status]}", {"run_id": self.run_id, "tool_call_id": call_id, "duration_ms": event.get("durationMs"), "summary": text[:4000]})
             return
         if event_type == "message_end":
             message = event.get("message") or {}
             message_error = _message_error(message)
             if message_error:
                 self._record_gateway_failure(message_error)
+                self.last_message_error = message_error
                 return
+            if message.get("role") == "assistant":
+                self.last_message_error = ""
             text = _assistant_text(message)
             if text:
                 self.final_text = text
@@ -739,10 +777,10 @@ class PiRuntime:
         finally:
             db.close()
 
-    def _event(self, kind: str, message: str) -> None:
+    def _event(self, kind: str, message: str, payload: dict | None = None) -> None:
         db = SessionLocal()
         try:
-            add_event(db, self.item_id, kind, message)
+            add_event(db, self.item_id, kind, message, payload)
             db.commit()
         finally:
             db.close()
@@ -787,6 +825,9 @@ class PiRuntime:
             if pending:
                 item.status = "blocked"
                 db.commit()
+                return
+            if self.last_message_error:
+                self._fail(self.last_message_error)
                 return
             if pending_git_delivery(db, item):
                 try:
@@ -846,6 +887,7 @@ class PiRuntime:
                     run.started_at,
                 )
             final_text = self.final_text or "Pi 已完成执行，请检查变更。"
+            record_task_result(db, item, work_package_path(item, self.project), run.id)
             backfill_acceptance_matrix(db, item, self.project, final_text)
             gateway_warning = _gateway_warning(self.gateway_failures)
             if gateway_warning:
@@ -1389,7 +1431,9 @@ def refresh_review_report(item_id: str) -> bool:
         if review is None:
             raise ValueError("未找到待复核记录")
         report = _latest_pi_report(item.session_id)
-        if report == item.result_summary and report == review.summary:
+        project = db.get(Project, item.project_id)
+        result_changed = record_task_result(db, item, work_package_path(item, project), review.run_id) if project else False
+        if report == item.result_summary and report == review.summary and not result_changed:
             return False
         item.result_summary = report
         item.error = None

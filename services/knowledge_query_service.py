@@ -20,7 +20,7 @@ _GENERIC_TERMS = {
     "this", "that", "from", "where", "when", "error", "warn", "info", "exception",
     "api", "http", "https", "www", "com", "json", "code", "time", "date", "read",
 }
-_MAX_FILES_PER_ROOT = 160
+_MAX_FILES_PER_ROOT = 400
 _MAX_FILE_BYTES = 180_000
 _MAX_QUERY_TERMS = 80
 _MAX_RESULTS = 10
@@ -138,7 +138,7 @@ def _knowledge_documents(root: Path, roots: list[Path]) -> tuple[list[dict], lis
     truncated_roots: list[str] = []
     seen: set[Path] = set()
     for search_root in roots:
-        paths = sorted(search_root.rglob("*.md"))
+        paths = sorted(search_root.rglob("*.md"), key=_recency_key, reverse=True)
         if len(paths) > _MAX_FILES_PER_ROOT:
             truncated_roots.append(str(search_root.relative_to(root)))
         for path in paths[:_MAX_FILES_PER_ROOT]:
@@ -164,6 +164,14 @@ def _knowledge_documents(root: Path, roots: list[Path]) -> tuple[list[dict], lis
                 }
             )
     return documents, truncated_roots
+
+
+def _recency_key(path: Path) -> tuple[int, str]:
+    # 超出文件上限时优先保留最近修改的页面，避免新沉淀的知识因文件名靠后被静默排除
+    try:
+        return path.stat().st_mtime_ns, str(path)
+    except OSError:
+        return 0, str(path)
 
 
 def _query_terms(question: str) -> list[str]:

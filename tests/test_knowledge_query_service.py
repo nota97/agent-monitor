@@ -1,3 +1,5 @@
+import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -75,15 +77,19 @@ def test_search_reports_truncated_roots(tmp_path, monkeypatch):
     root = tmp_path / "GALIXXX"
     domain = root / "wiki" / "demo"
     domain.mkdir(parents=True)
-    (domain / "a-规则.md").write_text("# 规则\nbeforeSave 回调约束。", encoding="utf-8")
-    (domain / "b-规则.md").write_text("# 规则\nbeforeSave 回调约束。", encoding="utf-8")
+    older = domain / "a-规则.md"
+    newer = domain / "b-规则.md"
+    older.write_text("# 规则\nbeforeSave 回调约束。", encoding="utf-8")
+    newer.write_text("# 规则\nbeforeSave 回调约束。", encoding="utf-8")
+    os.utime(older, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(newer, ns=(2_000_000_000, 2_000_000_000))
     monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
     monkeypatch.setattr("services.knowledge_query_service._MAX_FILES_PER_ROOT", 1)
 
     result = search_knowledge(Project(name="Demo", repo_path=str(tmp_path / "demo")), "beforeSave 回调怎么写？")
 
     assert result["truncated_roots"] == ["wiki/demo"]
-    assert [source["path"] for source in result["sources"]] == ["wiki/demo/a-规则.md"]
+    assert [source["path"] for source in result["sources"]] == ["wiki/demo/b-规则.md"]
 
 
 def test_query_read_and_adopt_are_recorded_on_the_work_item(tmp_path, monkeypatch):
@@ -167,6 +173,17 @@ def test_scout_report_requires_scout_read_evidence(tmp_path, monkeypatch):
     assert report_item_knowledge_scout("item-scout", report, session) == {"success": True}
     kinds = [event.kind for event in session.query(TaskEvent).filter_by(work_item_id="item-scout").all()]
     assert "knowledge_scout" in kinds
+    stored = session.query(TaskEvent).filter_by(work_item_id="item-scout", kind="knowledge_scout").one()
+    assert json.loads(stored.payload)["evidence"][0]["relevance"] == "direct"
+
+
+def test_scout_evidence_relevance_accepts_analogy_and_rejects_unknown_values():
+    from pydantic import ValidationError
+    from schemas import KnowledgeScoutEvidence
+
+    assert KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="类比", relevance="analogy").relevance == "analogy"
+    with pytest.raises(ValidationError):
+        KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="x", relevance="maybe")
 
 
 def test_scout_negative_conclusion_requires_searched_scope(tmp_path):

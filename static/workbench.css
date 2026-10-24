@@ -190,6 +190,15 @@ button { color: inherit; }
 .detail-section h3 { margin: 0 0 10px; color: var(--muted); font-size: 10px; letter-spacing: .07em; text-transform: uppercase; }
 .detail-description, .summary-box { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.65; }
 .summary-box { padding: 13px; border-radius: 11px; background: rgba(118,118,128,.07); }
+.report-markdown > :first-child { margin-top: 0; }
+.report-markdown > :last-child { margin-bottom: 0; }
+.report-markdown p { margin: 0 0 12px; }
+.report-markdown h2, .report-markdown h3, .report-markdown h4, .report-markdown h5 { margin: 18px 0 8px; color: #303036; font-size: 13px; line-height: 1.35; }
+.report-markdown ul, .report-markdown ol { margin: 0 0 12px; padding-left: 22px; }
+.report-markdown li { margin: 4px 0; }
+.report-markdown code { padding: 1px 4px; border-radius: 4px; background: rgba(118,118,128,.12); font: .92em "SFMono-Regular", Menlo, monospace; }
+.report-markdown pre { margin: 10px 0 14px; padding: 11px; overflow-x: auto; border-radius: 8px; color: #d8dee9; background: #25282f; font: 11px/1.55 "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; }
+.report-markdown pre code { padding: 0; background: none; }
 .matrix-scroll { overflow-x: auto; }
 .acceptance-matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
 .acceptance-matrix th, .acceptance-matrix td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }

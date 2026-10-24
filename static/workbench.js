@@ -28,6 +28,52 @@ function escapeHtml(value = "") {
   return String(value).replace(/[&<>"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char]);
 }
 
+function inlineMarkdown(value) {
+  return escapeHtml(value)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_]+)__/g, "<strong>$1</strong>");
+}
+function reportMarkdown(text) {
+  const lines = String(text || "").replace(/\r/g, "").split("\n"); const output = []; let paragraph = []; let list = null; let code = null;
+  const flushParagraph = () => { if (paragraph.length) output.push(`<p>${paragraph.map(inlineMarkdown).join("<br>")}</p>`); paragraph = []; };
+  const flushList = () => { if (!list) return; output.push(`<${list.type}>${list.items.map((item) => `<li>${inlineMarkdown(item)}</li>`).join("")}</${list.type}>`); list = null; };
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) { flushParagraph(); flushList(); if (code) { output.push(`<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`); code = null; } else code = []; continue; }
+    if (code) { code.push(line); continue; }
+    const heading = line.match(/^\s{0,3}(#{1,4})\s+(.+?)\s*#*\s*$/); const bullet = line.match(/^\s*[-*+]\s+(.+)$/); const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (!line.trim()) { flushParagraph(); flushList(); continue; }
+    if (heading) { flushParagraph(); flushList(); const level = Math.min(heading[1].length + 1, 5); output.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`); continue; }
+    if (bullet || ordered) { flushParagraph(); const type = bullet ? "ul" : "ol"; if (!list || list.type !== type) { flushList(); list = { type, items: [] }; } list.items.push((bullet || ordered)[1]); continue; }
+    flushList(); paragraph.push(line);
+  }
+  flushParagraph(); flushList(); if (code) output.push(`<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`); return output.join("");
+}
+function reportParts(text) {
+  const lines = String(text || "").replace(/\r/g, "").split("\n");
+  const sectionHeading = /^\s*(#{1,6})\s+(.+?)\s*#*\s*$/;
+  const secondaryHeading = /(验收矩阵|验证记录|验证结果|待人工验证|^验证$)/;
+  const kept = []; const secondary = []; let target = kept;
+  for (const line of lines) {
+    const match = line.match(sectionHeading);
+    if (match) {
+      const title = match[2].replace(/[：:]$/, "").trim();
+      if (/浮云平台变更|平台变更|本轮追加的平台变更/.test(title)) { target = null; continue; }
+      target = secondaryHeading.test(title) ? secondary : kept;
+    }
+    if (target) target.push(line);
+  }
+  return { primary: kept.join("\n").trim(), secondary: secondary.join("\n").trim() };
+}
+function reportHtml(text) {
+  const parts = reportParts(text);
+  return `<div class="report-markdown">${reportMarkdown(parts.primary)}</div>`;
+}
+function reportSecondaryHtml(text) {
+  const secondary = reportParts(text).secondary;
+  return secondary ? `<section class="detail-section report-secondary"><h3>验证与待人工确认</h3><div class="summary-box"><div class="report-markdown">${reportMarkdown(secondary)}</div></div></section>` : "";
+}
+
 function renderReviewImages() {
   const preview = $("#reviewImagePreview");
   if (!preview) return;
@@ -243,6 +289,7 @@ async function openItem(itemId, quiet = false) {
       item.error,
       item.result_summary,
       item.acceptance_matrix,
+      item.task_result,
       item.knowledge_usage,
       item.blocker?.id,
       item.review?.id,
@@ -269,20 +316,29 @@ function detailHtml(item) {
   const visibleEvents = events.slice(0, 8);
   const olderEvents = events.slice(8);
   return `<header class="detail-head">
-    <div class="detail-head-copy"><small>${source} · ${escapeHtml(item.mode_label || item.mode)} · ${escapeHtml(item.executor_label || item.executor || "Pi")} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)} · 更新于 ${relativeTime(item.updated_at)}</p></div>
+    <div class="detail-head-copy"><small>${source} · ${escapeHtml(item.mode_label || item.mode)} · ${escapeHtml(item.executor_label || item.executor || "Pi")} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)}${item.task_result && item.task_result.runtime.status === "pending" ? " · 待业务验证" : ""} · 更新于 ${relativeTime(item.updated_at)}</p></div>
     <button class="icon-button" data-sheet-close>×</button>
   </header>
   ${actionHtml(item)}
-  ${item.result_summary ? `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${escapeHtml(item.result_summary)}</div></section>` : ""}
+  ${item.result_summary ? `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${reportHtml(item.result_summary)}</div></section>` : ""}
   ${item.fuyun_change_summary ? `<section class="detail-section"><h3>浮云平台变更</h3><div class="summary-box">${escapeHtml(item.fuyun_change_summary)}</div></section>` : ""}
   <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
   ${item.supplemental_description ? `<section class="detail-section"><h3>用户补充说明</h3><div class="detail-description">${escapeHtml(item.supplemental_description)}</div></section>` : ""}
   ${item.work_package_path ? `<section class="detail-section"><h3>工作包</h3><div class="detail-description">${escapeHtml(item.work_package_path)}</div></section>` : ""}
   ${acceptanceMatrixHtml(item.acceptance_matrix)}
+  ${taskResultHtml(item.task_result)}
+  ${reportSecondaryHtml(item.result_summary)}
   ${knowledgeUsageHtml(item.knowledge_usage)}
   <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>
   ${sessionHtml(item)}
   ${moduleHtml(item)}`;
+}
+
+function taskResultHtml(result) {
+  if (!result) return "";
+  const statuses = { pending: "待补充", covered: "已覆盖", passed: "已验证", failed: "未通过", "n/a": "不适用" };
+  const rows = result.requirements.map((row) => `<li><strong>${escapeHtml(row.id)} · ${escapeHtml(row.requirement)}</strong><br>${escapeHtml(statuses[row.status])} · ${escapeHtml(row.entry || "入口待定位")} → ${escapeHtml(row.target || "对象待定位")}<br>${escapeHtml(row.change)}<br>验证：${escapeHtml(statuses[row.verification])}${row.evidence ? ` · ${escapeHtml(row.evidence)}` : ""}</li>`).join("");
+  return `<section class="detail-section"><details><summary>需求入口覆盖与业务验证</summary><div class="summary-box"><ul>${rows}</ul><p>业务验证：${escapeHtml(statuses[result.runtime.status])} · ${escapeHtml(result.runtime.evidence || "尚无业务执行证据")}</p>${result.issues.length ? `<p>${escapeHtml(result.issues.join("；"))}</p>` : ""}</div></details></section>`;
 }
 
 function acceptanceMatrixHtml(matrix) {
@@ -299,7 +355,7 @@ function knowledgeUsageHtml(record) {
   const adopted = record.adopted || [];
   const scoutHtml = scouts.length
     ? `<ul>${scouts.map((scout) => {
-        const evidence = (scout.evidence || []).map((item) => `<li><code>${escapeHtml(item.path || "")}</code>${item.section ? ` #${escapeHtml(item.section)}` : ""} <small>${escapeHtml(item.point || "")}</small></li>`).join("");
+        const evidence = (scout.evidence || []).map((item) => `<li><code>${escapeHtml(item.path || "")}</code>${item.section ? ` #${escapeHtml(item.section)}` : ""}${item.relevance === "analogy" ? " <em>[类比]</em>" : ""} <small>${escapeHtml(item.point || "")}</small></li>`).join("");
         const body = scout.status !== "ok"
           ? `<small>失败：${escapeHtml(scout.status || "")}</small>`
           : scout.not_found

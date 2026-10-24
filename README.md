@@ -48,7 +48,13 @@ Git 提交默认关闭；勾选后由原任务 Agent 继续执行提交并推送
 
 探索→变更升级握手：探索会话首次触发修改类操作时，workbench-gate 弹确认；用户同意后写入会话 entry `gali-workbench-mode/v1`（`{mode, changedAt}`，gali-workflow 优先于环境变量读取），发通知 `[workbench-mode] change`，并阻断当次操作提示重试。工作台监听到该通知即持久化 `item.mode=change`、创建工作包、补记 Git 复核基线。
 
-工作包约定：路径为 `<项目根>/work/RM-<工单号>-<标题>`（正式交付且有工单号）或 `WB-<任务ID>-<标题>`；探索任务不建包。包内 `evidence/` 是 Fuyun 快照、回滚参考与审计文件的固定落点。正式交付任务调用 reviewer 前须备齐三件套 `开发切片.md`、`验证记录.md`、`复核记录.md`；发生过 Fuyun 写入时，工作包文本还须包含审计标记 `FUYUN_TARGET` / `FUYUN_SNAPSHOT` / `FUYUN_ROLLBACK` / `FUYUN_VERIFY_TARGET`。
+工作包约定：路径为 `<项目根>/work/RM-<工单号>-<标题>`（正式交付且有工单号）或 `WB-<任务ID>-<标题>`；探索任务不建包。包内 `evidence/` 是 Fuyun 快照、回滚参考与审计文件的固定落点。正式交付只保留 `完成报告.md`、`任务结果.json`、`验收矩阵.md` 三个顶层文件；方案、验证、人工步骤和 reviewer 结论全部写入完成报告。旧工作包中的三件套仍可读取，但新任务不再创建。完成报告前调用一次 reviewer；发生过 Fuyun 写入时保留审计标记，无平台写入时明确记录无平台变更。
+
+普通变更和正式交付还会预置 `任务结果.json`：按原需求编号保存入口、实际对象、改动、验证状态和证据，驳回反馈追加为新条目。Agent 保留系统预置的 `id`、`requirement`，补齐 `entry`、`target`、`change` 后标记 `covered`；不适用时说明依据。reviewer 前置检查会拦截未覆盖条目；任务收尾及刷新报告时校验任务身份和需求完整性，将结果写入任务事件。校验不通过会显示问题并保留人工复核入口。
+
+`platform_changes` 按 `target=类型:ID` 跨轮合并，记录名称、版本、改动、`applied/reverted` 和本工作包 `evidence/` 内的审计文件，平台卡片优先展示入库对象，旧任务兼容 Markdown 摘要。`runtime` 独立记录业务验证状态与方式；配置回读、离线测试不能填业务通过，尚未实跑显示“待业务验证”。服务端校验的是记录完整性与证据文件存在性，业务事实仍需 Agent 和人工复核。
+
+reviewer 的超时、失败与有效复核分别记录。有效复核须返回 Standards、Spec 两轴和独立一行 `REVIEW_STATUS=completed`，该标记表示检查结束，仍可包含阻断项。超时或失败不占两次有效复核额度，最多允许一次失败恢复；会话恢复时悬挂尝试记为失败。失败输出保留阶段结论，修复复核聚焦阻断项和受影响链路。Pi 全局扩展或 reviewer 定义更新后，新进程加载新配置，已有会话须重新加载。
 
 工作台配置位于 `config.yaml`：
 

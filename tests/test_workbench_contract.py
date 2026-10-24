@@ -50,7 +50,7 @@ def test_contract_shape():
     assert set(CONTRACT["reserved_env_keys"]) <= set(CONTRACT["env"])
     assert set(CONTRACT["gate_env_keys"]) <= set(CONTRACT["env"])
     assert CONTRACT["modes"] == ["investigate", "change", "delivery"]
-    assert len(CONTRACT["work_package"]["delivery_files"]) == 3
+    assert CONTRACT["work_package"]["delivery_files"] == [CONTRACT["work_package"]["report_file"]]
     assert len(CONTRACT["fuyun_audit_markers"]) == 4
 
 
@@ -68,6 +68,7 @@ def test_gali_workflow_source_contains_all_contract_literals():
         CONTRACT["session_entries"]["workbench_mode"],
         *CONTRACT["notifications"]["fuyun_prefixes"],
         *CONTRACT["work_package"]["delivery_files"],
+        CONTRACT["work_package"]["result_file"],
         *CONTRACT["fuyun_audit_markers"],
         f'"{CONTRACT["work_package"]["root_dir"]}"',
         f'"{CONTRACT["work_package"]["evidence_dir"]}"',
@@ -86,6 +87,7 @@ def test_repo_sources_take_contract_values_instead_of_literals():
         CONTRACT["session_entries"]["workbench_mode"],
         CONTRACT["notifications"]["mode_change"],
         CONTRACT["work_package"]["report_file"],
+        CONTRACT["work_package"]["result_file"],
         *CONTRACT["work_package"]["delivery_files"],
         *CONTRACT["fuyun_audit_markers"],
     ]

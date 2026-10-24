@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { commandConfirmationReason, investigationMutationReason, writeConfirmationReason } from "../extensions/workbench-gate-policy.mjs";
+import { formatScoutEvidence } from "../extensions/workbench-scout-format.mjs";
 
 const cwd = "/workspace/project";
 
@@ -69,4 +70,29 @@ test("探索任务 /tmp 临时产物豁免", () => {
 	assert.match(investigationMutationReason("bash", { command: "npm install lodash" }), /升级为普通变更/);
 	assert.match(investigationMutationReason("bash", { command: "echo hack >> settings.py" }), /升级为普通变更/);
 	assert.match(investigationMutationReason("write", { path: "notes.md" }, "/workspace/project"), /升级为普通变更/);
+});
+
+test("探查证据返回文本逐条保留 direct/analogy 标记", () => {
+	const base = { path: "wiki/demo/规则.md", section: "正确做法", point: "同一句要点" };
+	const direct = formatScoutEvidence([{ ...base, relevance: "direct" }]);
+	const analogy = formatScoutEvidence([{ ...base, relevance: "analogy" }]);
+	assert.notDeepEqual(direct, analogy);
+	assert.match(direct.join("\n"), /\[直接\] wiki\/demo\/规则\.md #正确做法：同一句要点/);
+	assert.match(analogy.join("\n"), /\[类比\] wiki\/demo\/规则\.md #正确做法：同一句要点/);
+});
+
+test("缺少 relevance 的证据按直接处理，类比页在建议回读里同样标注", () => {
+	const lines = formatScoutEvidence(
+		[
+			{ path: "wiki/demo/a.md", section: null, point: "A" },
+			{ path: "wiki/demo/b.md", section: null, point: "B", relevance: "analogy" },
+		],
+		["wiki/demo/a.md", "wiki/demo/b.md"],
+	);
+	assert.match(lines.join("\n"), /\[直接\] wiki\/demo\/a\.md：A/);
+	assert.equal(lines.at(-1), "建议回读：wiki/demo/a.md、wiki/demo/b.md（类比）");
+});
+
+test("没有证据时不输出证据页标题", () => {
+	assert.deepEqual(formatScoutEvidence([], []), []);
 });

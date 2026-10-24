@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { commandConfirmationReason, investigationMutationReason, writeConfirmationReason } from "./workbench-gate-policy.mjs";
+import { formatScoutEvidence } from "./workbench-scout-format.mjs";
 import { KNOWLEDGE_ACTOR_ENV, WORK_ITEM_ID_ENV, WORK_MODE_ENV, WORK_RUN_ID_ENV, WORKBENCH_API_ENV, WORKBENCH_MODE_ENTRY, WORKBENCH_MODE_NOTIFICATION } from "./workbench-contract.mjs";
 
 const protectedTools = new Set(["resolve_redmine_issue", "resolve_redmine_issues", "log_redmine_time"]);
@@ -45,9 +46,10 @@ const SCOUT_SYSTEM_PROMPT = `你是知识库探查子代理（scout），只回�
 3. 结论只能建立在你读过的页上，search 摘录不能当证据。
 4. knowledge_search 总预算 ${SCOUT_SEARCH_BUDGET} 次；禁止单个词的查询（至少组合两个概念），与已发查询高度重合的换词重试无意义。
 5. 收到「低产出熔断」提示后必须停止搜索：诚实的 not_found 加具体的 searched 清单，比继续换词更有价值。
+6. 每条 evidence 必须标 relevance：direct=该页直接描述本问题涉及的对象/链路/地区的约定；analogy=其他地区、对象或场景的同类规则，仅供类比。conclusion 先写 direct 的结论；analogy 内容合并成末尾一句并注明「仅类比」，不要逐条展开。
 最终消息必须是纯 JSON（无 markdown 围栏、无多余文字）：
 {"conclusion": "直接回答问题，≤2000字", "confidence": "high|medium|low", "not_found": false,
- "evidence": [{"path": "wiki/…", "section": "章节名或null", "point": "该页支撑结论的一句话"}],
+ "evidence": [{"path": "wiki/…", "section": "章节名或null", "point": "该页支撑结论的一句话", "relevance": "direct|analogy"}],
  "searched": ["查证过的域/索引页/关键词"], "followup_paths": ["建议主代理回读的页"]}
 未找到相关知识时 not_found=true、evidence=[]，searched 必须具体列出查过哪些域、索引和关键词。`;
 
@@ -325,6 +327,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 					path: String(item.path),
 					section: item.section ? String(item.section) : null,
 					point: String(item.point || "见该页").slice(0, 500),
+					relevance: item.relevance === "analogy" ? "analogy" : "direct",
 				}));
 			const payload = {
 				question,
@@ -352,11 +355,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 			} else {
 				lines.push(`探查结论（confidence: ${payload.confidence || "未标"}）：`);
 				lines.push(payload.conclusion);
-				if (evidence.length) {
-					lines.push("证据页：");
-					for (const item of evidence) lines.push(`- ${item.path}${item.section ? ` #${item.section}` : ""}：${item.point}`);
-				}
-				if (payload.followup_paths.length) lines.push(`建议回读：${payload.followup_paths.join("、")}`);
+				lines.push(...formatScoutEvidence(evidence, payload.followup_paths));
 			}
 			lines.push("提醒：采用任何结论前必须自己用 knowledge_read 回读证据页原文，探查子代理的读取不满足 knowledge_adopt 校验。");
 			return { content: [{ type: "text", text: lines.join("\n") }] };

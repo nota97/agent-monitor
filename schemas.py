@@ -146,6 +146,7 @@ class KnowledgeScoutEvidence(BaseModel):
     path: str = Field(min_length=8, max_length=1000)
     section: str | None = Field(default=None, max_length=200)
     point: str = Field(min_length=1, max_length=500)
+    relevance: Literal["direct", "analogy"] = "direct"
 
 
 class KnowledgeScoutReport(BaseModel):

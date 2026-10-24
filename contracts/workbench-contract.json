@@ -37,7 +37,8 @@
     "redmine_prefix": "RM-",
     "local_prefix": "WB-",
     "report_file": "完成报告.md",
-    "delivery_files": ["开发切片.md", "验证记录.md", "复核记录.md"]
+    "result_file": "任务结果.json",
+    "delivery_files": ["完成报告.md"]
   },
   "fuyun_audit_markers": ["FUYUN_TARGET", "FUYUN_SNAPSHOT", "FUYUN_ROLLBACK", "FUYUN_VERIFY_TARGET"],
   "review_scope_prefix": "WB-"

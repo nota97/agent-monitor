@@ -28,8 +28,8 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20260824-1" in page.text
-    assert "workbench.css?v=20260824-1" in page.text
+    assert "workbench.js?v=20261023-2" in page.text
+    assert "workbench.css?v=20261023-1" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
     assert 'id="createFromTemplate"' in page.text

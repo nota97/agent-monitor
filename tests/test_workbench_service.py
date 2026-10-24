@@ -130,7 +130,10 @@ def test_work_item_mode_controls_work_package_shape(tmp_path):
     assert change_package is not None and (change_package / "evidence").is_dir()
     assert not (change_package / "开发切片.md").exists()
     assert delivery_package is not None and (delivery_package / "evidence").is_dir()
-    assert {(delivery_package / name).is_file() for name in ["开发切片.md", "验证记录.md", "复核记录.md"]} == {True}
+    assert (delivery_package / "完成报告.md").is_file()
+    assert (delivery_package / "任务结果.json").is_file()
+    assert (delivery_package / "验收矩阵.md").is_file()
+    assert not any((delivery_package / name).exists() for name in ["开发切片.md", "验证记录.md", "复核记录.md"])
     assert item_dict(db, delivery, project)["work_package_path"] == str(delivery_package)
 
 
@@ -215,6 +218,8 @@ def test_workbench_prompt_requires_endpoint_release_check_and_upfront_isomorph_s
 
     assert "核对实际调用入口及发布依赖" in prompt
     assert "保留为待发布候选" in prompt
+    assert "开发环境平台可直接调用本地后端接口" in prompt
+    assert "新增接口必须有明确的触发入口" in prompt
     assert "分别记录代码完成、平台配置写入、接口部署、业务验证四项状态" in prompt
     assert "平台回读通过不等于业务功能可用" in prompt
     assert "动手前盘点与改动目标同构或共用的关联对象" in prompt
@@ -266,6 +271,9 @@ def test_workbench_prompt_scout_guidance_switches_for_continuation_round(tmp_pat
     assert "不要对已答问题重复探查" not in fresh_prompt
     assert "不要对已答问题重复探查" in rework_prompt
     assert "开工前把任务翻译成 1-2 个具体问题" not in rework_prompt
+    assert "failure_evidence" in rework_prompt
+    assert "behavior_revision" in rework_prompt
+    assert "runtime:" in rework_prompt and "business:" in rework_prompt
 
 
 def test_workbench_prompt_requires_homologous_object_checklist(tmp_path):
@@ -337,6 +345,24 @@ def test_workbench_prompt_requires_structured_fuyun_changes(tmp_path):
     assert "- 无（仅代码改动或只读排查）" in prompt
 
 
+def test_delivery_prompt_has_one_contract_for_review_and_runtime(tmp_path):
+    from services.workbench_service import build_task_prompt
+
+    project = Project(name="Delivery Contract", repo_path=str(tmp_path))
+    item = WorkItem(id="item-delivery-contract", project_id=1, title="调整表单", mode="delivery")
+
+    prompt = build_task_prompt(item, project)
+
+    assert "一个人类可读的完成报告" in prompt
+    assert "完成报告前只调用一次 reviewer" in prompt
+    assert "仅发生 Fuyun 写入或执行时补审计" in prompt
+    assert "配置回读和离线测试只能保持 `pending`" in prompt
+    assert "完整人工步骤、输入和预期结果可进入人工复核" in prompt
+    assert "缺少人工计划则阻断" in prompt
+    assert "入口、参数解包、查询接口或 SQL、校验谓词、保存回调、新增业务规则" in prompt
+    assert "完成前补齐三件套和 Fuyun 审计" not in prompt
+
+
 def test_workbench_prompt_requires_short_git_read_commands(tmp_path):
     from services.workbench_service import build_task_prompt
 
@@ -363,6 +389,7 @@ def test_workbench_prompt_includes_query_driven_knowledge_guidance(tmp_path):
     assert "knowledge_search" in prompt
     assert "knowledge_adopt" in prompt
     assert "探查子代理读过的不算数" in prompt
+    assert "标为 analogy 的页只是其他地区/对象的类比线索" in prompt
     assert "单一事实源" in prompt
     assert "[K1]" not in prompt
 
@@ -391,6 +418,21 @@ def test_prepare_acceptance_matrix_records_startup_event(tmp_path):
 
     event = db.query(TaskEvent).filter_by(work_item_id=item.id, kind="acceptance_matrix_ready").one()
     assert "runtime" in event.payload
+
+
+def test_fuyun_change_summary_keeps_previous_review_after_rerun(tmp_path):
+    from services.workbench_service import fuyun_change_summary_for_item
+
+    db = make_db()
+    project = Project(id=1, name="demo", repo_path=str(tmp_path))
+    item = WorkItem(id="item-history", project_id=1, title="demo", result_summary="本轮仅记录修复结果")
+    run = ExecutionRun(id="run-history", work_item_id=item.id, session_id="session-history", prompt="demo", status="success", final_text="旧报告")
+    old = Review(id="review-old", work_item_id=item.id, run_id=run.id, status="rejected", summary="## 浮云平台变更\n\n- 视图 `demoView`：新增列")
+    db.add_all([project, item, run, old])
+    db.commit()
+
+    assert "demoView" in fuyun_change_summary_for_item(db, item)
+    db.close()
 
 
 def test_fuyun_change_summary_prefers_work_package_report(tmp_path):
@@ -522,6 +564,79 @@ def test_backfill_acceptance_matrix_from_work_package(tmp_path):
     assert rows["platform"]["evidence"] == "`evidence/post.json`"
     assert rows["runtime"]["status"] == "n/a"
     assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="acceptance_matrix_backfilled").count() == 1
+
+
+def test_backfill_acceptance_matrix_accepts_reformatted_table(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Matrix Reformat", repo_path=str(tmp_path)))
+    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="平台配置", mode="change"))
+    package = ensure_work_package(db, item, project)
+    (package / "验收矩阵.md").write_text(
+        "| 层 | 必检 | 状态 | 核验结果与证据 |\n"
+        "|---|---|---|---|\n"
+        "| scope 需求与范围 | 是 | passed | 见开发切片 |\n"
+        "| runtime 运行时/业务动作 | 是 | n/a | 后端未启动，交人工 |\n",
+        encoding="utf-8",
+    )
+
+    backfill_acceptance_matrix(db, item, project, "完成")
+    db.commit()
+
+    rows = {row["id"]: row for row in json.loads(item.acceptance_matrix)}
+    assert rows["scope"]["status"] == "passed"
+    assert rows["scope"]["evidence"] == "见开发切片"
+    assert rows["runtime"]["status"] == "n/a"
+    assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="warning").count() == 0
+
+
+def test_backfill_acceptance_matrix_locates_columns_by_header(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Matrix Header", repo_path=str(tmp_path)))
+    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="平台配置", mode="change"))
+    package = ensure_work_package(db, item, project)
+    (package / "验收矩阵.md").write_text(
+        "| 层 | 状态 | 证据 | 备注 |\n"
+        "|---|---|---|---|\n"
+        "| scope 需求与范围 | passed | 见开发切片 | 无 |\n"
+        "\n"
+        "| 层 | 必检 | 核验结果与证据 | 状态 |\n"
+        "|---|---|---|---|\n"
+        "| code 代码/服务 | 是 | 16项测试通过 | passed |\n"
+        "| data 数据/数据库 | 是 | 校验内审状态过滤 | passed |\n",
+        encoding="utf-8",
+    )
+
+    backfill_acceptance_matrix(db, item, project, "完成")
+    db.commit()
+
+    rows = {row["id"]: row for row in json.loads(item.acceptance_matrix)}
+    assert rows["scope"] == {**rows["scope"], "status": "passed", "evidence": "见开发切片"}
+    assert rows["code"] == {**rows["code"], "status": "passed", "evidence": "16项测试通过"}
+    assert rows["data"]["status"] == "passed"
+    assert rows["data"]["evidence"] == "校验内审状态过滤"
+
+
+def test_backfill_acceptance_matrix_warns_when_file_unparseable(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Matrix Warn", repo_path=str(tmp_path)))
+    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="平台配置", mode="change"))
+    package = ensure_work_package(db, item, project)
+    (package / "验收矩阵.md").write_text("全部通过，详见完成报告。\n", encoding="utf-8")
+
+    backfill_acceptance_matrix(db, item, project, "完成")
+    db.commit()
+
+    assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="warning").count() == 1
+
+
+def test_acceptance_matrix_marks_platform_required_for_button_trigger_task(tmp_path):
+    from services.workbench_service import build_acceptance_matrix
+
+    item = WorkItem(id="item-trigger", project_id=1, title="进口制单-表头保存时回填", description="生成草单按钮触发")
+
+    rows = {row["id"]: row for row in build_acceptance_matrix(item)}
+
+    assert rows["platform"]["required"] is True
 
 
 def test_item_dict_marks_legacy_report_without_structured_fuyun_changes(tmp_path):
@@ -1018,6 +1133,66 @@ def test_message_end_records_provider_gateway_error(tmp_path, monkeypatch):
     event = db.query(TaskEvent).filter_by(work_item_id=item_id, kind="gateway_error").one()
     assert "Connection error." in event.message
     assert runtime.gateway_failures == ["Connection error."]
+
+
+def _settle_after_events(tmp_path, monkeypatch, suffix, events):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Gateway Settle Demo", repo_path=str(tmp_path))
+    item = WorkItem(id=f"item-{suffix}", project_id=1, title="网关收口", status="running", session_id=f"{suffix}-session")
+    run = ExecutionRun(id=f"run-{suffix}", work_item_id=item.id, session_id=item.session_id, prompt="do it")
+    db.add_all([project, item, run])
+    db.commit()
+    item_id, run_id, session_id = item.id, run.id, item.session_id
+    db.refresh(project)
+    db.close()
+    runtime = pi_workbench_service.PiRuntime(item_id, run_id, project, session_id, "do it")
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pi_workbench_service, "_work_package_strays", lambda *args, **kwargs: [])
+    monkeypatch.setattr(pi_workbench_service, "collect_review", lambda *args, **kwargs: ("", "", ""))
+    monkeypatch.setattr(pi_workbench_service, "stage_new_non_test_files", lambda *args, **kwargs: [])
+    monkeypatch.setattr(pi_workbench_service, "backfill_acceptance_matrix", lambda *args, **kwargs: None)
+    with pi_workbench_service._runtime_lock:
+        pi_workbench_service._runtimes[item_id] = runtime
+    try:
+        for event in events:
+            runtime._handle_event(event)
+    finally:
+        pi_workbench_service._remove_runtime(item_id)
+    return factory(), item_id, run_id
+
+
+_OVERLOADED = "OpenAI upstream is currently overloaded, please retry shortly."
+
+
+def test_settled_after_exhausted_gateway_retries_enters_review_as_gateway_failed(tmp_path, monkeypatch):
+    error_message = {"role": "assistant", "stopReason": "error", "errorMessage": _OVERLOADED}
+    db, item_id, run_id = _settle_after_events(tmp_path, monkeypatch, "gw-exhausted", [
+        {"type": "message_end", "message": error_message},
+        {"type": "message_end", "message": error_message},
+        {"type": "agent_settled"},
+    ])
+
+    item = db.get(WorkItem, item_id)
+    assert item.status == "review"
+    assert "网关连接失败" in item.result_summary
+    assert db.get(ExecutionRun, run_id).status == "failed"
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="gateway_failed").count() == 1
+
+
+def test_settled_after_gateway_retry_succeeded_completes_normally(tmp_path, monkeypatch):
+    db, item_id, run_id = _settle_after_events(tmp_path, monkeypatch, "gw-recovered", [
+        {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": _OVERLOADED}},
+        {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "已完成"}]}},
+        {"type": "agent_settled"},
+    ])
+
+    assert db.get(WorkItem, item_id).status == "review"
+    assert db.get(ExecutionRun, run_id).status == "success"
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="gateway_failed").count() == 0
 
 
 def test_restart_pi_in_new_session_queues_fresh_context(tmp_path, monkeypatch):
@@ -1654,6 +1829,7 @@ def test_review_approval_delegates_git_and_preserves_unrelated_staging(tmp_path,
     assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip() == original_head
     assert "#217342 修复制单按钮" in item.next_prompt
     assert "git commit --only" in item.next_prompt
+    assert "测试文件默认不提交" in item.next_prompt
     assert "不提交、不推送、不合并" not in item.next_prompt
 
     started = []
@@ -1702,6 +1878,18 @@ def test_review_approval_delegates_git_and_preserves_unrelated_staging(tmp_path,
     assert local_head == remote_head
     assert item.status == "done"
     assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="git_push_completed").count() == 1
+
+
+@pytest.mark.parametrize("path", [
+    "tests/test_service.py",
+    "src/__tests__/button.spec.ts",
+    "src/OrderTest.java",
+])
+def test_git_delivery_rejects_test_files_in_agent_commit(tmp_path, path):
+    from services.workbench_service import _is_test_file_path
+
+    assert _is_test_file_path(path) is True
+    assert _is_test_file_path("src/OrderService.java") is False
 
 
 def test_review_approval_queues_agent_when_baseline_was_dirty(tmp_path):

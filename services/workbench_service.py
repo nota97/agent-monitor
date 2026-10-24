@@ -22,6 +22,7 @@ from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
 from schemas import ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
 from services.redmine_service import resolve_issue
+from services.task_result_service import RESULT_FILE, platform_change_summary, prepare_task_result, task_result_summary
 from settings import BASE_DIR, get_settings
 
 
@@ -74,7 +75,7 @@ def cleanup_review_images(db: Session, current: datetime | None = None) -> int:
 
 
 def archive_stale_work_packages(db: Session, current: datetime | None = None) -> int:
-    # 完成超期任务的工作包只压 evidence/(体积大头),三件套等 md 保持原样可读
+    # 完成超期任务只压 evidence/(体积大头)，完成报告、结果 JSON 和验收矩阵保持可读
     archive_days = getattr(get_settings().workbench, "work_package_archive_days", 7)
     cutoff = (current or datetime.now().astimezone()) - timedelta(days=archive_days)
     archived = 0
@@ -212,17 +213,16 @@ def ensure_work_package(db: Session, item: WorkItem, project: Project) -> Path |
 
     package.mkdir(parents=True, exist_ok=True)
     (package / _EVIDENCE_DIR).mkdir(exist_ok=True)
+    prepare_task_result(db, item, package)
     if mode == "delivery":
-        slice_name, verify_name, review_name = _WP_CONTRACT["delivery_files"]
-        templates = {
-            slice_name: f"# 开发切片\n\n- 工作台任务：{item.id}\n- 来源：{'Redmine #' + str(item.external_id) if item.external_id else '本地正式交付'}\n- 待 Pi 补充需求点、改动点和验证方式。\n",
-            verify_name: f"# 验证记录\n\n- 工作台任务：{item.id}\n- 待 Pi 记录可重复的验证信号与结果。\n",
-            review_name: f"# 复核记录\n\n- 工作台任务：{item.id}\n- 待 Pi 按 Standards 与 Spec 双轴记录复核结论。\n",
-        }
-        for name, content in templates.items():
-            path = package / name
-            if not path.exists():
-                path.write_text(content, encoding="utf-8")
+        report_path = package / _REPORT_FILE
+        if not report_path.exists():
+            report_path.write_text(
+                f"# 完成报告\n\n- 工作台任务：{item.id}\n- 来源：{'Redmine #' + str(item.external_id) if item.external_id else '本地正式交付'}\n\n"
+                "## 改动摘要\n\n- 待 Pi 补充改动落点、行为变化和业务效果。\n\n"
+                "## 验证与复核\n\n- 在此记录验证命令、人工步骤、预期结果、Standards/Spec 结论和遗留风险。\n",
+                encoding="utf-8",
+            )
         matrix_path = package / "验收矩阵.md"
         if not matrix_path.exists():
             matrix_path.write_text(acceptance_matrix_markdown(item), encoding="utf-8")
@@ -231,7 +231,7 @@ def ensure_work_package(db: Session, item: WorkItem, project: Project) -> Path |
 
 def build_acceptance_matrix(item: WorkItem) -> list[dict]:
     context = " ".join(filter(None, [item.title, item.description, item.prompt, item.module_key])).lower()
-    platform = any(keyword in context for keyword in ("fuyun", "浮云", "表单", "编排", "低代码", "元数据"))
+    platform = any(keyword in context for keyword in ("fuyun", "浮云", "表单", "编排", "低代码", "元数据", "按钮", "保存", "草单", "列表", "页面", "前端", "事件"))
     code = any(keyword in context for keyword in ("代码", "后端", "接口", "服务", "java", "vue", "api", "测试"))
     data = any(keyword in context for keyword in ("数据库", "数据", "字段", "表", "导入", "同步", "sql"))
     return [
@@ -285,7 +285,7 @@ def build_acceptance_matrix(item: WorkItem) -> list[dict]:
             "layer": "回归/交付证据",
             "required": True,
             "requirement": "汇总改动文件、审计、验证记录、遗留风险和人工验收项。",
-            "verification": "工作包三件套/任务报告与事件记录齐全",
+            "verification": "完成报告、任务结果、验收矩阵与事件记录齐全",
             "status": "pending",
             "evidence": "",
         },
@@ -336,20 +336,43 @@ _ACCEPTANCE_LAYER_IDS = {
 }
 
 
+_ACCEPTANCE_STATUSES = {"passed", "failed", "n/a", "pending"}
+
+
 def _read_acceptance_matrix_markdown(path: Path) -> dict[str, dict[str, str]]:
     if not path.is_file():
         return {}
     result: dict[str, dict[str, str]] = {}
+    header_cols: tuple[int, int | None] | None = None
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.startswith("|"):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) < 6:
+        layer_id = next(
+            (
+                layer_id
+                for name, layer_id in _ACCEPTANCE_LAYER_IDS.items()
+                if cells[0].startswith(layer_id) or name in cells[0]
+            ),
+            None,
+        )
+        if not layer_id:
+            if "状态" in cells:
+                header_cols = (
+                    cells.index("状态"),
+                    next((i for i, cell in enumerate(cells) if "证据" in cell), None),
+                )
             continue
-        layer_id = _ACCEPTANCE_LAYER_IDS.get(cells[0])
-        if not layer_id or cells[4] not in {"passed", "failed", "n/a", "pending"}:
+        if header_cols:
+            status_col, evidence_col = header_cols
+        else:
+            # 无表头时退回启发式：首个状态值单元格为状态，其余情况下最后一格为证据
+            status_col = next((i for i, cell in enumerate(cells) if i and cell in _ACCEPTANCE_STATUSES), None)
+            evidence_col = len(cells) - 1 if status_col is not None and status_col != len(cells) - 1 else None
+        if status_col is None or status_col >= len(cells) or cells[status_col] not in _ACCEPTANCE_STATUSES:
             continue
-        result[layer_id] = {"status": cells[4], "evidence": cells[5]}
+        evidence = cells[evidence_col] if evidence_col is not None and evidence_col < len(cells) else ""
+        result[layer_id] = {"status": cells[status_col], "evidence": evidence}
     return result
 
 
@@ -367,6 +390,8 @@ def backfill_acceptance_matrix(db: Session, item: WorkItem, project: Project, re
             row["evidence"] = update["evidence"]
             changed += 1
     item.acceptance_matrix = json.dumps(matrix, ensure_ascii=False)
+    if package and (package / "验收矩阵.md").is_file() and not updates:
+        add_event(db, item.id, "warning", "验收矩阵.md 存在但未解析出任何层状态，复核页矩阵仍为 pending，请人工核对该文件")
     add_event(
         db,
         item.id,
@@ -474,6 +499,7 @@ def queue_git_delivery(db: Session, item: WorkItem, project: Project) -> None:
 
 逐仓库检查 git status、git diff 和 git diff --cached，结合原任务上下文区分本任务改动与既有改动。
 允许仓库存在既有暂存或未暂存文件；保留无关文件的工作区和暂存状态，只提交本任务相关内容。
+测试文件默认不提交：排除 tests/、test/、__tests__/ 目录，以及 test_*、*_test、*.test.*、*.spec.*、*Test、*Tests、*TestCase 文件；即使这些文件有本轮改动，也保留在工作区，不纳入提交。
 禁止 git add -A、无路径的 git commit、reset --hard、clean、强推、合并、部署或更新 Redmine。
 有无关暂存文件时可使用 git commit --only -- <本任务路径>；同文件混有无关改动时按 hunk 隔离，无法安全区分才请求用户。
 推送到当前分支上游；无上游时使用 origin 的同名分支。失败时如实报告，不得声称完成。
@@ -492,6 +518,21 @@ def pending_git_delivery(db: Session, item: WorkItem) -> dict | None:
         return None
     event = db.query(TaskEvent).filter_by(work_item_id=item.id, kind="git_delivery_requested").order_by(desc(TaskEvent.id)).first()
     return json.loads(event.payload) if event else None
+
+
+def _is_test_file_path(path: str) -> bool:
+    parts = Path(path).parts
+    if any(part.casefold() in {"test", "tests", "__tests__"} for part in parts[:-1]):
+        return True
+    name = parts[-1].casefold()
+    stem = Path(name).stem
+    return (
+        name.startswith("test_")
+        or stem.endswith("_test")
+        or ".test." in name
+        or ".spec." in name
+        or stem.endswith(("test", "tests", "testcase"))
+    )
 
 
 def finish_git_delivery(db: Session, item: WorkItem, project: Project, report: str) -> None:
@@ -518,6 +559,10 @@ def finish_git_delivery(db: Session, item: WorkItem, project: Project, report: s
             raise ValueError("Agent 返回的 Git 仓库或提交无效")
         if _git(repo, "rev-parse", "HEAD") != commit:
             raise ValueError("Agent 返回的提交与仓库 HEAD 不一致")
+        committed_files = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines()
+        test_files = [path for path in committed_files if _is_test_file_path(path)]
+        if test_files:
+            raise ValueError(f"Agent 提交包含测试文件，未完成交付：{', '.join(test_files[:20])}")
         branch = _git(repo, "symbolic-ref", "--short", "HEAD")
         remote = _git(repo, "config", f"branch.{branch}.remote")
         ref = _git(repo, "config", f"branch.{branch}.merge")
@@ -662,8 +707,10 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
 {item.next_prompt or '检查当前进度，继续完成原任务，并重新验证可能中断的操作。'}{diagnosis}
 
 针对本轮意见检查当前改动并完成修复，不要从头重复已完成的探查；已有结论和知识依据仍适用时直接复用，出现新问题再补充取证。
+本轮属于续跑/返工：若上轮同一症状再次出现，先在 `{RESULT_FILE}` 增加 failure_evidence（症状、真实观察、证据来源、假设、决策），并取得支持新方案的新证据；没有新证据不得只替换 ID、store、查询接口或解包方式继续试错。行为逻辑确有变化时递增 behavior_revision；仅补文档、补证据、需求澄清未改行为或重复同一验证不递增。行为版本边界按下方交付契约执行。
 保留已满足的需求，回归本轮修复及受影响链路，更新原工作包中的验证、验收状态和完成报告；仅剩人工验证时写清步骤与预期结果后交回复核。
-完成报告沿用原格式，突出本轮改动、验证结果和遗留项。原有禁止提交、推送、合并、部署及更新 Redmine 状态或登记工时的约束继续有效。
+逐项更新工作包 `{RESULT_FILE}` 中的需求入口、对象、改动与证据；保留预置条目，平台变更按 target 更新，回滚标 reverted，业务未实跑保持 pending。真实通过的 evidence 必须以 `runtime:` 或 `business:` 开头，明确真实入口、输入和结果；静态回读、离线测试只能保持 pending。完整人工步骤、输入和预期结果可带 pending 进入人工复核。
+完成报告沿用原格式，突出本轮改动、验证结果和遗留项；`runtime=pending` 只能表示待人工复核，不得写成业务通过。原有禁止提交、推送、合并、部署及更新 Redmine 状态或登记工时的约束继续有效。
 """
     source = f"Redmine 工单 #{item.external_id}" if item.external_id else "本地任务"
     if item.external_id:
@@ -685,7 +732,7 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
         "知识库：工作台不会预先注入或代替你匹配知识页。涉及客户实例或平台知识时，先遵守 AGENTS.md 的域判断，按三步走："
         + knowledge_scout_step +
         "② 任务中出现已知实体锚点（表名/编码/接口名）时直接用 `knowledge_search` 查，不必再起探查；"
-        "③ scout 结论或候选片段只是线索，实际采用某页影响结论或实现前，必须自己用 `knowledge_read` 回读原文（探查子代理读过的不算数），再调用 `knowledge_adopt` 记录依据。"
+        "③ scout 结论或候选片段只是线索，实际采用某页影响结论或实现前，必须自己用 `knowledge_read` 回读原文（探查子代理读过的不算数），再调用 `knowledge_adopt` 记录依据；scout 证据标为 analogy 的页只是其他地区/对象的类比线索，默认不回读采用，确需借鉴时在 reason 写明为何适用于本任务对象。"
         "采用时尽量传 section 和回读返回的 read_hash；reason 写明具体采用的结论、对本任务的影响及适用边界，区分排查线索与已确认根因。页面已变更时重新回读。"
         "Skill 不在知识查询范围内，仍按原有机制加载。知识页与 skill 正文不一致时一律以 skill 为准——带 #指针 标签的页口诀只是索引摘要，采用前按页内落点核对 skill 权威章节，不要拿口诀直接当结论。"
     )
@@ -694,7 +741,7 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
     mode_guidance = {
         "investigate": "本轮为探索排查：只读定位、复现和验证，不得修改项目文件、数据库或 Fuyun 配置；fuyun_get 等取证输出保存到 /tmp。确需实施修改时，直接执行目标写操作，门禁会弹出「升级为普通变更」确认并自动初始化工作包——不要用 ask_workbench 请求升级或分配工作包，阻塞回复不会改变任务模式。",
         "change": f"本轮为普通变更：工作台负责 Git 基线和人工复核；不要求工作包三件套。涉及 Fuyun 写入时，证据必须写入 {package}/{_EVIDENCE_DIR}/。",
-        "delivery": f"本轮为正式交付：工作台已初始化 {package} 及{'、'.join(Path(name).stem for name in _WP_CONTRACT['delivery_files'])}；完成前补齐三件套和 Fuyun 审计。",
+        "delivery": f"本轮为正式交付：工作台已初始化 {package}、{Path(_REPORT_FILE).stem}、任务结果和验收矩阵。交付物只有一个人类可读的完成报告，以及 `{RESULT_FILE}`、`验收矩阵.md` 两个机器/状态文件；所有方案、验证、人工步骤和 Standards/Spec 结论合并写入完成报告。完成报告前只调用一次 reviewer；仅 reviewer 报阻断且完成修复后才可二次调用，未完成不得写成已复核。仅发生 Fuyun 写入或执行时补审计，否则记录无平台变更。",
     }[mode]
     diagnostic_source = " ".join(filter(None, [item.title, item.description, item.prompt]))
     if mode in ("change", "delivery") and DIAGNOSTIC_WORDING_RE.search(diagnostic_source):
@@ -730,28 +777,30 @@ def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | 
 执行要求：
 一、流程
 1. 先只读预检需求、问题信号、实际生效链路和最小改动方案。根因与最小方案明确后，在当前任务模式与授权范围内直接执行修改，不要仅为确认方案请求用户；探索模式的写操作按其升级门禁处理（见「二、模式」）。
-2. 动手前盘点与改动目标同构或共用的关联对象（共享调用方、成对对象、真实保存路径），并据此确定改动范围；不要等到收尾再补清单。
-3. 涉及后端接口新增或变更时，动手前核对实际调用入口及发布依赖。依赖（接口部署等）未就绪时，相关入口保留为待发布候选，不要提前激活会阻断现有业务的入口。
+2. 动手前盘点与改动目标同构或共用的关联对象（共享调用方、成对对象、真实保存路径），并据此确定改动范围；不要等到收尾再补清单。判断导入/编排已有校验时扫描节点完整 SQL 和实际字段，不按节点名称或需求文字推断。
+   有工作包时先读 `{RESULT_FILE}`：逐条将原始需求绑定到真实入口和实际对象，独立按钮、菜单父路径、导入与批量入口分别核对；每条填写 entry、target、change 和 status（covered/n/a，后者须写依据）。只有实际验证后才填 verification=passed 并附 evidence。
+3. 涉及后端接口新增或变更时，动手前核对实际调用入口及发布依赖。新增接口必须有明确的触发入口（平台按钮/事件或调用方），完成报告写明入口。开发环境平台可直接调用本地后端接口，启动本地后端即可，无需部署：入口写入开发环境平台属于交付范围，写入后启动本地后端经该入口联调验证，无法启动时写明原因。仅当入口会作用于开发环境以外的环境且依赖未就绪时，才保留为待发布候选，不要提前激活会阻断现有业务的入口。
 4. 只有缺少决定性信息、存在会显著改变实现或影响范围的多种解读，或目标对象冲突导致无法继续实施时，才通过工作台请求用户处理；不要把普通技术取舍上抛。提问开头必须先用一两句概述已完成的改动和当前卡点。
-5. 以下情形不得阻塞：① 改动已完成、仅剩人工验证或业务回归——有工作包时把详细步骤和预期结果写入验证记录、完成报告只列待验证结论并引用，无工作包时在完成报告写全，然后直接完成，交人工复核时一并回归；② 工作区存在非本任务产生的未跟踪或未提交文件——默认保留不动、只修改本任务相关文件，并在完成报告中列出这些既有文件。
+ 5. 以下情形不得阻塞：① 改动已完成、仅剩人工验证或业务回归——有工作包时把步骤、输入和预期结果写入验证记录，`runtime` 保持 `pending`，完成报告只列待验证结论并引用，无工作包时在完成报告写全，然后交人工复核，不得写成业务通过；② 工作区存在非本任务产生的未跟踪或未提交文件——默认保留不动、只修改本任务相关文件，并在完成报告中列出这些既有文件。
 
 二、模式
 {mode_guidance}
 
 三、边界
-- 不提交、不推送、不合并、不部署，也不要更新 Redmine 状态或登记工时。
+- 不提交、不推送、不合并、不部署（本地启动后端联调不算部署），也不要更新 Redmine 状态或登记工时。
 - Git 只读检查逐条执行并限制输出，不要把 `git diff`、`git status` 等串成长 Bash 命令；工作台已设置 `GIT_OPTIONAL_LOCKS=0`，不得自行覆盖。长命令超时会中断 Git 并可能遗留锁文件。
 - 涉及 Fuyun、凭证与业务验证时，按 Pi 浮云流程指针读取相关规则，并遵守项目上下文和工具门禁；涉及浮云元数据或编排时，动手前另读 `{Path.home() / '.pi/agent/references/reviewer-fuyun.md'}`，核对其中适用的同构维度。
 
 四、完成报告
 - 开头必须是三行「改动摘要」，让复核者一眼看清——第一行改动落点（改了哪些文件/平台对象，逐个列名），第二行行为变化（改前→改后），第三行业务效果（票面诉求如何被满足）；摘要之后再展开：改动内容、验证命令及结果、待人工验证清单（如有，逐条列结论并按文档规则引用验证记录）、遗留风险，供用户复核。
 - 包含 `## 同构对象清单`，逐项写「对象 → 改/不改 → 理由」；确认无同构对象时写 `- 无（说明排查范围）`。
-- 包含独立的 `## 浮云平台变更` 段落。仅记录本任务实际写入浮云平台的表单、列表、对象或元数据，写清名称/编码、ID、版本变化和具体属性；Git 代码、测试和 work/ 文件不得写入该段落。没有平台写入时写 `- 无（仅代码改动或只读排查）`。
+- 包含独立的 `## 浮云平台变更` 段落。有工作包时仅引用 `{RESULT_FILE}` 的 platform_changes，名称、ID、版本及属性只在该 JSON 维护；无工作包时在此写全实际平台变更。Git 代码、测试和 work/ 文件不得写入该段落；没有平台写入时写 `- 无（仅代码改动或只读排查）`。
 - 涉及后端接口时，分别记录代码完成、平台配置写入、接口部署、业务验证四项状态，并写明调用入口；平台回读通过不等于业务功能可用。
 - 完成前逐项更新跨层验收矩阵（有工作包时更新 `验收矩阵.md`，否则把矩阵状态写入完成报告）；不要手写召回编号复盘。
+ - 有工作包时补齐 `{RESULT_FILE}`，并保留系统预置的 `version`、`work_item_id`、requirements 的 `id`/`requirement`。行为版本从 1 开始；只有入口、参数解包、查询接口或 SQL、校验谓词、保存回调、新增业务规则等行为逻辑变化才递增 `behavior_revision`，补文档/证据、需求澄清未改行为或重复验证不递增；递增时必须补 `failure_evidence`。`platform_changes` 只写实际平台变更，`runtime` 记录运行时状态；真实入口、输入和结果明确以 `runtime:` 或 `business:` 开头才可填 `passed`，配置回读和离线测试只能保持 `pending`。`pending` 若附完整人工步骤、输入和预期结果可进入人工复核，缺少人工计划则阻断。所有验证明细和 reviewer 的 Standards/Spec 结论写入完成报告，reviewer 按当前 `behavior_revision` 复核并写 `REVIEW_STATUS`。
 
 五、文档写作
-工作包文档坚持单一事实源与整段写入：同一信息只在一处写全——`## 同构对象清单`、`## 浮云平台变更` 只在完成报告展开，开发切片与复核记录用一行引用（如「见完成报告 §同构对象清单」）不复述；有工作包时验证明细和待验证步骤只写 `{_WP_CONTRACT['delivery_files'][1]}`，完成报告给结论加指针，无工作包时在完成报告写全。每份文档攒齐内容后整段写入，单份文档编辑次数控制在 1-2 次，不要逐小节 edit 反复打磨。
+工作包文档坚持单一事实源与整段写入：需求入口、平台对象和验证状态以 `{RESULT_FILE}` 为准；所有人类可读的方案、验证、人工步骤、同构对象、平台变更和复核结论只写 `{_REPORT_FILE}`，不再拆分开发切片、验证记录和复核记录。每份文档攒齐内容后整段写入，单份文档编辑次数控制在 1-2 次，不要逐小节 edit 反复打磨。
 """
 
 
@@ -799,7 +848,28 @@ def extract_fuyun_change_summary_for_item(item: WorkItem) -> str | None:
         structured = _fuyun_change_section(report.splitlines())
         if structured is not None:
             return structured or "无浮云平台变更。"
+        report_summary = extract_fuyun_change_summary(report)
+        if report_summary and report_summary != "历史任务未记录结构化的浮云平台变更。":
+            return report_summary
     return extract_fuyun_change_summary(item.result_summary)
+
+
+def fuyun_change_summary_for_item(db: Session, item: WorkItem) -> str | None:
+    """保留驳回续跑前报告中的平台变更，避免新报告覆盖历史变更摘要。"""
+    summary = extract_fuyun_change_summary_for_item(item)
+    if summary and summary not in {"历史任务未记录结构化的浮云平台变更。", "无浮云平台变更。"}:
+        return summary
+    reviews = (
+        db.query(Review)
+        .filter(Review.work_item_id == item.id)
+        .order_by(desc(Review.created_at))
+        .all()
+    )
+    for review in reviews:
+        historical = extract_fuyun_change_summary(review.summary)
+        if historical and historical not in {"历史任务未记录结构化的浮云平台变更。", "无浮云平台变更。"}:
+            return historical
+    return summary
 
 
 def extract_fuyun_change_summary(result_summary: str | None) -> str | None:
@@ -815,6 +885,13 @@ def extract_fuyun_change_summary(result_summary: str | None) -> str | None:
         legacy = _report_section(lines, {"已完成", "改动内容", "变更内容"})
         if legacy:
             return f"以下内容从完成报告兼容提取：\n{legacy}"
+
+    # 兼容工作包报告中的平台落点段落：续跑报告可能只保留实现摘要，平台对象仍在工作包内。
+    platform_context = _report_section(lines, {"代码与平台落点", "平台落点", "平台对象"})
+    if platform_context:
+        platform_lines = [line for line in platform_context.splitlines() if re.search(r"平台|表单|编排|弹框|节点|locale|View|view|Fuyun", line, re.IGNORECASE)]
+        if platform_lines:
+            return "以下内容从完成报告兼容提取：\n" + "\n".join(platform_lines)
 
     # 部分旧报告只写了 Fuyun 表模型属性，既没有结构化标题也没有工具名。
     legacy_context = _legacy_fuyun_context(lines)
@@ -947,6 +1024,7 @@ def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> di
     mode = work_item_mode(item)
     blocker = latest_blocker(db, item.id)
     review = latest_review(db, item.id)
+    result = task_result_summary(db, item)
     return {
         "id": item.id,
         "project_id": item.project_id,
@@ -969,7 +1047,8 @@ def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> di
         "acceptance_matrix": _acceptance_matrix(item) if item.acceptance_matrix else None,
         "session_id": item.session_id,
         "result_summary": item.result_summary,
-        "fuyun_change_summary": extract_fuyun_change_summary_for_item(item),
+        "fuyun_change_summary": (platform_change_summary(result) if result else None) or fuyun_change_summary_for_item(db, item),
+        "task_result": result,
         "diff_summary": item.diff_summary,
         "changed_files": (item.changed_files or "").splitlines(),
         "error": item.error,
