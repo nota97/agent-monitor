@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,11 +16,12 @@ from sqlalchemy import desc, update
 
 from contracts import CONTRACT, CONTRACT_PATH
 from database.session import SessionLocal
-from services.task_result_service import record_task_result
+from services.task_result_service import RESULT_FILE, record_task_result
 from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
 from services.codex_scout_service import review_escalation_label, run_review_escalation as run_codex_escalation_diagnosis
 from services.knowledge_capture_service import CAPTURE_RESULT_PREFIX, raw_material_paths, verify_capture_result
+from services.timing_service import delivery_call, tool_outcome
 from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, archive_stale_work_packages, backfill_acceptance_matrix, build_rclaude_prompt, build_task_prompt, ensure_work_package, finish_git_delivery, new_id, pending_git_delivery, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
 from settings import BASE_DIR, get_settings
 from services.workbench_service import latest_review_escalation_context, pending_review_diagnosis
@@ -50,6 +51,13 @@ _GATEWAY_FAILURE_MARKERS = (
 )
 _WORKBENCH_MODE_CHANGE_NOTIFICATION = CONTRACT["notifications"]["mode_change"]
 _TEST_DIRECTORIES = {"test", "tests", "__tests__"}
+_REVIEWER_STATUS_RE = {
+    "standards_status": re.compile(r"^STANDARDS_STATUS=\s*(pass|block)\s*$", re.MULTILINE),
+    "spec_status": re.compile(r"^SPEC_STATUS=\s*(pass|block)\s*$", re.MULTILINE),
+    "runtime_status": re.compile(r"^RUNTIME_STATUS=\s*(passed|pending|failed|n/a)\s*$", re.MULTILINE),
+    "review_status": re.compile(r"^REVIEW_STATUS=\s*(completed|incomplete)\s*$", re.MULTILINE),
+}
+_REVIEWER_BLOCKERS_RE = re.compile(r"^BLOCKERS=(.*)$", re.MULTILINE)
 
 
 def now() -> datetime:
@@ -256,6 +264,17 @@ def _is_unit_test_file(path: str) -> bool:
     )
 
 
+def _reviewer_contract(text: str) -> dict:
+    contract = {
+        key: (match.group(1).lower() if (match := pattern.search(text)) else None)
+        for key, pattern in _REVIEWER_STATUS_RE.items()
+    }
+    blockers = _REVIEWER_BLOCKERS_RE.search(text)
+    contract["blockers"] = blockers.group(1).strip() if blockers else None
+    contract["valid"] = all(contract[key] for key in _REVIEWER_STATUS_RE) and contract["blockers"] is not None
+    return contract
+
+
 def capture_review_baseline(project_path: str) -> dict:
     repositories = []
     for repo in _review_repositories(project_path):
@@ -440,8 +459,8 @@ def _knowledge_capture_prompt(item: WorkItem, project: Project, review: Review |
 本任务已通过人工复核，复核说明：{notes}
 本轮为工作台任务 {item.id}（{project.name}·{source}·{item.title}）；新增 raw 素材开头必须写 `来源：工作台任务 {item.id}`{source_suffix}。
 按 chendian skill 流程筛选本轮会话中有长期价值的结论，无则明确跳过；不要更新 Redmine 状态或登记工时。
-知识库位于 `{knowledge_root}`；先读 `{knowledge_root}/_design/wiki-compiler.md`，新增素材保存到该库 raw/ 下。
-素材保留已验证结论、适用实例/版本/入口、关键证据、未验证边界。实测事实与推断分开，根因未定按现象记录。
+知识库位于 `{knowledge_root}`；先读 `{knowledge_root}/_design/wiki-compiler.md`、`{knowledge_root}/_design/knowledge-lifecycle.md` 的「沉淀入口」及素材模板，新增素材保存到该库 raw/ 下。
+素材保留已验证结论、适用实例/环境/版本/入口、实际验证日期、关键证据、未验证边界。人工复核通过不等于运行验证；实测事实与推断分开，根因未定按现象记录。纠正旧知识时填写模板的纠正关系，收尾明确待编译生效。
 证据使用稳定小节标题；关键日志、SQL结果或前后对比脱敏后随素材保存，工作包路径只作补充。只追加素材，保留既有 raw。
 结束时单独输出一行（不包代码块），paths 使用 raw/ 下的知识库相对路径：
 {CAPTURE_RESULT_PREFIX}{{"status":"written","paths":["raw/域/新素材.md"],"reason":"本轮长期价值"}}
@@ -488,7 +507,7 @@ def capture_knowledge(item_id: str) -> None:
         capture_result = verify_capture_result(stdout_text, result.returncode, knowledge_root, before, item_id)
         if capture_result["status"] == "written":
             kind = "knowledge_capture_done"
-            message = f"沉淀已核验：新增 {len(capture_result['paths'])} 篇素材（退出码 {result.returncode}）"
+            message = f"沉淀已核验：新增 {len(capture_result['paths'])} 篇素材，待编译生效（退出码 {result.returncode}）"
         else:
             kind = "knowledge_capture_skipped"
             message = f"本次跳过沉淀：{capture_result['reason']}"
@@ -524,6 +543,7 @@ class PiRuntime:
         self.project = project
         self.session_id = session_id
         self.prompt = prompt
+        self.reviewer_enabled = True
         self.work_mode = work_mode
         self.work_package_path = work_package_path
         self.work_package_candidate = work_package_candidate
@@ -534,10 +554,13 @@ class PiRuntime:
         self.gateway_failures: list[str] = []
         self.last_message_error = ""
         self.settled = False
+        self.result_repair_attempts = 0
         self.restarting = False
         self.work_package_cleanup_requested = False
         self.review_baseline: dict | None = None
         self.reviewer_calls: set[str] = set()
+        self.reviewer_revisions: dict[str, int] = {}
+        self.tool_timings: dict[str, dict] = {}
 
     def start(self) -> None:
         command = [
@@ -558,6 +581,7 @@ class PiRuntime:
                 _CONTRACT_ENV["workbench_flag"]: "1",
                 _CONTRACT_ENV["work_item_id"]: self.item_id,
                 _CONTRACT_ENV["work_mode"]: self.work_mode,
+                _CONTRACT_ENV["reviewer_enabled"]: "1" if self.reviewer_enabled else "0",
                 _CONTRACT_ENV["project_root"]: self.project.repo_path,
                 _CONTRACT_ENV["review_owner"]: "workbench",
                 "GALI_CONTRACT_PATH": str(CONTRACT_PATH),
@@ -695,21 +719,72 @@ class PiRuntime:
                 message = str(event.get("message") or "Pi 通知")
                 if message == _WORKBENCH_MODE_CHANGE_NOTIFICATION:
                     self._upgrade_to_change_mode()
+                elif message.startswith("[Fuyun "):
+                    match = re.match(r"^\[Fuyun ([^\]]+)\]\s*(.*)$", message)
+                    if match:
+                        label, detail = match.groups()
+                        target = detail.split("；", 1)[0].split(maxsplit=1)[0] if detail.strip() else ""
+                        audit = re.search(r"审计：([^\s。；]+)", detail)
+                        kinds = {
+                            "写入完成": "fuyun_write_completed",
+                            "写入待回读": "fuyun_write_pending",
+                            "创建完成": "fuyun_create_completed",
+                            "创建待回读": "fuyun_create_pending",
+                            "回读通过": "fuyun_readback_completed",
+                            "回读未通过": "fuyun_readback_failed",
+                            "业务执行完成": "fuyun_execution_completed",
+                            "业务执行待核查": "fuyun_execution_pending",
+                        }
+                        self._event(kinds.get(label, "fuyun_event"), message, {
+                            "run_id": self.run_id,
+                            "target": target,
+                            "audit_path": audit.group(1) if audit else None,
+                            "source": "pi_notification",
+                        })
+                    else:
+                        self._event("notification", message)
                 else:
                     self._event("notification", message)
             return
         if event_type == "tool_execution_start":
             tool_name = str(event.get("toolName") or "tool")
-            self._event("tool", f"正在执行 {tool_name}")
             args = event.get("args") or {}
             requests = [args, *args.get("tasks", []), *args.get("chain", [])]
+            call_id = str(event.get("toolCallId") or "")
+            timing = {"run_id": self.run_id, "tool_call_id": call_id, "tool": tool_name,
+                      "roles": [str(r["agent"]) for r in requests if r.get("agent")],
+                      "phase": "delivery" if delivery_call(tool_name, args) else None,
+                      "started_at": now().isoformat()}
+            self.tool_timings[call_id] = timing
+            self._event("tool", f"正在执行 {tool_name}", timing)
             if tool_name == "subagent" and any(request.get("agent") == "reviewer" for request in requests):
                 call_id = str(event.get("toolCallId") or "")
                 self.reviewer_calls.add(call_id)
+                if self.work_package_path:
+                    try:
+                        self.reviewer_revisions[call_id] = json.loads((Path(self.work_package_path) / RESULT_FILE).read_text(encoding="utf-8"))["behavior_revision"]
+                    except (OSError, ValueError, KeyError):
+                        pass
                 self._event("reviewer_started", "独立复核已启动", {"run_id": self.run_id, "tool_call_id": call_id})
             return
         if event_type == "tool_execution_end":
             call_id = str(event.get("toolCallId") or "")
+            timing = self.tool_timings.pop(call_id, None)
+            if timing:
+                ended = now()
+                result = event.get("result") or {}
+                self._event("tool_finished", f"{timing['tool']} 执行结束", {
+                    **timing, "ended_at": ended.isoformat(),
+                    "duration_ms": round((ended - datetime.fromisoformat(timing["started_at"])).total_seconds() * 1000),
+                    **tool_outcome(result, bool(event.get("isError")), timing["roles"]),
+                })
+            if timing and timing["tool"] == "fuyun_verify":
+                verification = (event.get("result", {}).get("details") or {}).get("fuyun_verification")
+                if isinstance(verification, dict):
+                    self._event("fuyun_verification", "已记录浮云定向验证结果", {
+                        "run_id": self.run_id,
+                        **{key: verification.get(key) for key in ("kind", "status", "runtime", "duration_ms", "summary_path", "target", "scope")},
+                    })
             if call_id not in self.reviewer_calls:
                 return
             self.reviewer_calls.discard(call_id)
@@ -722,19 +797,30 @@ class PiRuntime:
                 content = messages[-1].get("content", []) if messages else []
                 text = "\n".join(filter(None, [reviewer.get("errorMessage"), reviewer.get("stderr"), *[part.get("text", "") for part in content if part.get("type") == "text"]]))
                 failed = reviewer.get("exitCode") != 0 or reviewer.get("stopReason") in {"error", "aborted"}
+            contract = _reviewer_contract(text)
             if "门禁拦截" in text:
                 status = "blocked"
             elif re.search(r"timed out|timeout|超时", text, re.I) and failed:
                 status = "timeout"
-            elif failed or not all(axis in text.lower() for axis in ("standards", "spec")) or not re.search(r"^REVIEW_STATUS=completed\s*$", text, re.M):
+            elif failed or not contract["valid"] or contract["review_status"] != "completed":
                 status = "failed"
             else:
                 status = "completed"
-            labels = {"blocked": "被门禁拒绝", "timeout": "超时，未完成", "failed": "失败或结论不完整", "completed": "已返回 Standards 与 Spec 结论"}
-            self._event(f"reviewer_{status}", f"独立复核{labels[status]}", {"run_id": self.run_id, "tool_call_id": call_id, "duration_ms": event.get("durationMs"), "summary": text[:4000]})
+            labels = {"blocked": "被门禁拒绝", "timeout": "超时，未完成", "failed": "失败或结论不完整", "completed": "已返回结构化结论"}
+            revision = self.reviewer_revisions.pop(call_id, None)
+            self._event(f"reviewer_{status}", f"独立复核{labels[status]}", {"run_id": self.run_id, "tool_call_id": call_id, "duration_ms": reviewer.get("durationMs", event.get("durationMs")) if reviewer else event.get("durationMs"), "summary": text[:4000], "status_source": "pi_tool_result_projection", **contract, **({"behavior_revision": revision} if revision is not None else {})})
             return
         if event_type == "message_end":
             message = event.get("message") or {}
+            if message.get("role") == "assistant" and message.get("durationMs") is not None:
+                ended = now()
+                duration = max(0, message["durationMs"])
+                self._event("model_response", "模型响应结束", {
+                    "run_id": self.run_id, "duration_ms": duration,
+                    "phase": "delivery" if any(p.get("type") == "toolCall" and delivery_call(p.get("name", ""), p.get("arguments") or {}) for p in message.get("content", [])) else None,
+                    "started_at": (ended - timedelta(milliseconds=duration)).isoformat(),
+                    "ended_at": ended.isoformat(),
+                })
             message_error = _message_error(message)
             if message_error:
                 self._record_gateway_failure(message_error)
@@ -867,6 +953,15 @@ class PiRuntime:
                 db.commit()
                 self.send({"id": f"work-package-cleanup-{uuid4().hex}", "type": "prompt", "message": message})
                 return
+            if not self._check_task_result(db, item, run):
+                return
+            package = work_package_path(item, self.project)
+            prepared_summary = None
+            if package:
+                from services.delivery_service import BEGIN, prepare_delivery
+                report_path = package / _REPORT_FILE
+                if self.work_mode == "delivery" or (report_path.is_file() and BEGIN in report_path.read_text(encoding="utf-8")):
+                    prepared_summary = prepare_delivery(db, item, self.project, run.id).get("summary")
             self.settled = True
             if self.work_mode == "investigate":
                 stat, changed_files, diff = "只读探索任务，未收集 Git 复核差异。", "", ""
@@ -886,8 +981,7 @@ class PiRuntime:
                     item,
                     run.started_at,
                 )
-            final_text = self.final_text or "Pi 已完成执行，请检查变更。"
-            record_task_result(db, item, work_package_path(item, self.project), run.id)
+            final_text = prepared_summary or self.final_text or "Pi 已完成执行，请检查变更。"
             backfill_acceptance_matrix(db, item, self.project, final_text)
             gateway_warning = _gateway_warning(self.gateway_failures)
             if gateway_warning:
@@ -926,6 +1020,38 @@ class PiRuntime:
             db.close()
             if self.settled and self.process and self.process.poll() is None:
                 self.process.terminate()
+
+    def _check_task_result(self, db, item: WorkItem, run: ExecutionRun) -> bool:
+        record_task_result(db, item, work_package_path(item, self.project), run.id)
+        latest = db.query(TaskEvent).filter(
+            TaskEvent.work_item_id == item.id,
+            TaskEvent.kind.in_(["task_result", "task_result_prepared", "task_result_warning"]),
+        ).order_by(TaskEvent.id.desc()).first()
+        if latest is None or latest.kind != "task_result_warning":
+            return True
+        payload = json.loads(latest.payload)
+        package = work_package_path(item, self.project)
+        report = package / _REPORT_FILE if package else None
+        managed = bool(report and report.is_file() and "<!-- workbench:delivery:start -->" in report.read_text(encoding="utf-8"))
+        if payload.get("run_id") != run.id or not (payload.get("invalid_result") or (managed and payload.get("issues"))):
+            return True
+        errors = "\n".join(payload.get("issues", []))
+        db.commit()
+        if self.result_repair_attempts >= 2:
+            self._fail("结构化任务结果自动修复两轮后仍未通过校验：\n" + errors)
+            return False
+        self.result_repair_attempts += 1
+        add_event(db, item.id, "task_result_repair_requested", "结构化结果校验失败，已回交执行 Agent 修复", {
+            "run_id": run.id, "attempt": self.result_repair_attempts, "issues": payload.get("issues", []),
+        })
+        db.commit()
+        self.send({"id": f"result-repair-{uuid4().hex}", "type": "prompt", "message": (
+            f"交付前结构化结果校验未通过，请修复当前工作包的 {RESULT_FILE}，再给出完成报告。"
+            "本轮仅修复结果文件格式、需求原文和真实证据引用；不要为消除校验错误重做平台写入、"
+            "修改业务逻辑、伪造证据或把未执行的业务验证改为通过。保留系统预置需求 id/requirement；"
+            "没有版本值时填写空字符串。工作包：" + str(work_package_path(item, self.project)) + "\n具体错误：\n" + errors
+        )})
+        return False
 
     def _record_gateway_failure(self, error: str) -> None:
         detail = error.strip()[:2000]
@@ -1337,6 +1463,7 @@ def start_work_item(item_id: str) -> None:
             runtime = RClaudeRuntime(item.id, run.id, project, session_id, prompt)
         else:
             runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
+            runtime.reviewer_enabled = item.reviewer_enabled
             runtime.work_mode = item.mode
             runtime.work_package_path = str(package) if package else None
             runtime.work_package_candidate = str(proposed_work_package_path(item, project))
@@ -1418,8 +1545,8 @@ def refresh_review_report(item_id: str) -> bool:
         item = db.get(WorkItem, item_id)
         if item is None:
             raise ValueError("任务不存在")
-        if item.status != "review":
-            raise ValueError("只有待复核任务可以刷新 Agent 报告")
+        if item.status not in {"review", "done"}:
+            raise ValueError("只有待复核或已完成任务可以刷新 Agent 报告")
         if work_item_executor(item) != "pi" or not item.session_id:
             raise ValueError("当前任务没有可刷新的 Pi session")
         review = (
@@ -1428,17 +1555,39 @@ def refresh_review_report(item_id: str) -> bool:
             .order_by(desc(Review.created_at))
             .first()
         )
-        if review is None:
+        if item.status == "review" and review is None:
             raise ValueError("未找到待复核记录")
-        report = _latest_pi_report(item.session_id)
+        if item.status == "done":
+            review = None
+            run = (
+                db.query(ExecutionRun)
+                .filter(ExecutionRun.work_item_id == item.id, ExecutionRun.session_id == item.session_id)
+                .order_by(desc(ExecutionRun.started_at))
+                .first()
+            )
+            if run is None:
+                raise ValueError("未找到当前 Pi session 的运行记录")
+        else:
+            run = db.get(ExecutionRun, review.run_id)
+        from services.delivery_service import COMPACT, prepare_delivery
         project = db.get(Project, item.project_id)
-        result_changed = record_task_result(db, item, work_package_path(item, project), review.run_id) if project else False
-        if report == item.result_summary and report == review.summary and not result_changed:
+        package = work_package_path(item, project) if project else None
+        report_path = package / _REPORT_FILE if package else None
+        compact = bool(report_path and report_path.is_file() and report_path.read_text(encoding="utf-8").startswith(COMPACT))
+        report = None if compact else _latest_pi_report(item.session_id)
+        run_id = run.id if run else review.run_id
+        result_changed = record_task_result(db, item, package, run_id) if project else False
+        if compact:
+            prepared = prepare_delivery(db, item, project, run_id, check_only=item.status == "done")
+            report = prepared.get("summary")
+        if report is None:
+            report = _latest_pi_report(item.session_id)
+        if report == item.result_summary and (review is None or report == review.summary) and not result_changed:
             return False
         item.result_summary = report
         item.error = None
-        review.summary = report
-        run = db.get(ExecutionRun, review.run_id)
+        if review:
+            review.summary = report
         if run:
             run.final_text = report
         add_event(db, item.id, "review_report_refreshed", "已从 Pi session 刷新 Agent 完成报告", {"session_id": item.session_id})
@@ -1526,6 +1675,7 @@ def restart_pi_runtime(item_id: str) -> None:
 
         new_runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
         new_runtime.review_baseline = baseline
+        new_runtime.reviewer_enabled = item.reviewer_enabled
         new_runtime.work_mode = item.mode
         new_runtime.work_package_path = str(package) if package else None
         new_runtime.work_package_candidate = str(proposed_work_package_path(item, project))

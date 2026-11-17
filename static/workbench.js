@@ -41,6 +41,11 @@ function reportMarkdown(text) {
   for (const line of lines) {
     if (/^\s*```/.test(line)) { flushParagraph(); flushList(); if (code) { output.push(`<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`); code = null; } else code = []; continue; }
     if (code) { code.push(line); continue; }
+    if (/^<!-- workbench:delivery:(start|end) -->$/.test(line.trim())) continue;
+    const summary = line.trim().match(/^<summary>(.*?)<\/summary>$/);
+    if (line.trim() === "<details>" || line.trim() === "</details>" || summary) {
+      flushParagraph(); flushList(); output.push(summary ? `<summary>${inlineMarkdown(summary[1])}</summary>` : line.trim()); continue;
+    }
     const heading = line.match(/^\s{0,3}(#{1,4})\s+(.+?)\s*#*\s*$/); const bullet = line.match(/^\s*[-*+]\s+(.+)$/); const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (!line.trim()) { flushParagraph(); flushList(); continue; }
     if (heading) { flushParagraph(); flushList(); const level = Math.min(heading[1].length + 1, 5); output.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`); continue; }
@@ -255,14 +260,14 @@ function taskCard(item, index) {
   const live = item.status === "running" ? '<span class="live-dot"></span>' : "";
   const description = item.error || item.description || item.result_summary || "等待 Agent 处理";
   const sessionId = item.session_id || "待分配";
-  const reportRefresh = item.status === "review" && item.executor !== "rclaude" && item.session_id
-    ? `<button type="button" class="card-refresh" data-report-refresh="${item.id}" aria-label="刷新 Agent 报告" title="刷新 Agent 报告">↻</button>`
+  const reportRefresh = ["review", "done"].includes(item.status) && item.executor !== "rclaude" && item.session_id
+    ? `<button type="button" class="card-refresh" data-report-refresh="${item.id}" aria-label="刷新 Agent 报告" title="刷新 Agent 报告"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 3v5h-5"/></svg></button>`
     : "";
   return `<article class="task-card" data-item="${item.id}" style="--order:${index || 0}">
-    <div class="task-meta"><span class="source-pill ${sourceClass}">${source}</span><span class="source-pill local">${escapeHtml(item.mode_label || item.mode)}</span><span class="source-pill local">${escapeHtml(item.executor_label || item.executor || "Pi")}</span><i class="priority-mark ${item.priority >= 80 ? "high" : ""}"></i>${reportRefresh}</div>
+    <div class="task-meta"><span class="source-pill ${sourceClass}">${source}</span><span class="source-pill local">${escapeHtml(item.mode_label || item.mode)}</span><span class="source-pill local">${escapeHtml(item.executor_label || item.executor || "Pi")}</span><i class="priority-mark ${item.priority >= 80 ? "high" : ""}"></i></div>
     <h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(description)}</p>
     <div class="card-session"><span>session</span><code title="${escapeHtml(sessionId)}">${escapeHtml(sessionId)}</code></div>
-    <footer class="card-foot">${live}<b>${escapeHtml(item.project_name)}</b><time>${relativeTime(item.updated_at)}</time></footer>
+    <footer class="card-foot">${live}<b>${escapeHtml(item.project_name)}</b><time>${relativeTime(item.updated_at)}</time>${reportRefresh}</footer>
   </article>`;
 }
 
@@ -291,6 +296,7 @@ async function openItem(itemId, quiet = false) {
       item.acceptance_matrix,
       item.task_result,
       item.knowledge_usage,
+      item.timing,
       item.blocker?.id,
       item.review?.id,
       item.events?.[0]?.id,
@@ -310,18 +316,37 @@ async function openItem(itemId, quiet = false) {
   }
 }
 
+function platformChangesHtml(item) {
+  const changes = item.fuyun_changes || [];
+  if (!changes.length) return item.fuyun_change_summary ? `<section class="detail-section"><h3>浮云平台变更</h3><div class="summary-box">${escapeHtml(item.fuyun_change_summary)}</div></section>` : "";
+  return `<section class="detail-section"><h3>浮云平台变更 <small>共 ${changes.length} 项</small></h3><div class="platform-changes">${changes.map(change => `<article class="platform-change">
+    <div class="platform-change-head"><strong>${escapeHtml(change.name)}</strong><span>${escapeHtml(change.status)}</span></div>
+    <p>平台编码：<code>${escapeHtml(change.code || "未记录")}</code></p>
+    <p>本轮改动：${escapeHtml(change.description || change.properties.find(property => property.label === "本轮改动")?.value || "未单独记录，展开查看详情")}</p>
+    ${change.code_path ? `<p>修改位置：<code>${escapeHtml(change.code_path)}</code></p>` : ""}
+    ${change.code_before || change.code_after ? `<div class="platform-code-change"><p>修改前</p><pre><code>${escapeHtml(change.code_before || "（空）")}</code></pre><p>修改后</p><pre><code>${escapeHtml(change.code_after || "（空）")}</code></pre></div>` : ""}
+    <details><summary>查看详情</summary>
+    <div class="platform-change-target">${escapeHtml(change.target)}</div>
+    ${change.properties.length ? `<dl>${change.properties.map(property => `<dt>${escapeHtml(property.label)}</dt><dd>${escapeHtml(property.value)}</dd>`).join("")}</dl>` : ""}
+    ${change.version ? `<p class="platform-change-version">版本：${escapeHtml(change.version)}</p>` : ""}
+    ${change.version_basis ? `<p class="platform-change-version">${escapeHtml(change.version_basis)}</p>` : ""}
+    ${change.evidence.length ? `<p>证据（${change.evidence.length} 份）</p><ul>${change.evidence.map(path => `<li>${escapeHtml(path)}</li>`).join("")}</ul>` : ""}
+    </details>
+  </article>`).join("")}</div></section>`;
+}
+
 function detailHtml(item) {
   const source = item.external_id ? `REDMINE #${item.external_id}` : "LOCAL TASK";
-  const events = item.events || [];
+  const events = (item.events || []).filter(event => !["model_response", "tool_finished"].includes(event.kind));
   const visibleEvents = events.slice(0, 8);
   const olderEvents = events.slice(8);
   return `<header class="detail-head">
-    <div class="detail-head-copy"><small>${source} · ${escapeHtml(item.mode_label || item.mode)} · ${escapeHtml(item.executor_label || item.executor || "Pi")} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)}${item.task_result && item.task_result.runtime.status === "pending" ? " · 待业务验证" : ""} · 更新于 ${relativeTime(item.updated_at)}</p></div>
+    <div class="detail-head-copy"><small>${source} · ${escapeHtml(item.mode_label || item.mode)} · ${escapeHtml(item.executor_label || item.executor || "Pi")} · Reviewer ${item.reviewer_enabled === false ? "关闭" : "启用"} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)}${item.task_result && item.task_result.runtime.status === "pending" ? " · 待开发环境业务验证（不阻塞）" : ""} · 更新于 ${relativeTime(item.updated_at)}</p></div>
     <button class="icon-button" data-sheet-close>×</button>
   </header>
   ${actionHtml(item)}
   ${item.result_summary ? `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${reportHtml(item.result_summary)}</div></section>` : ""}
-  ${item.fuyun_change_summary ? `<section class="detail-section"><h3>浮云平台变更</h3><div class="summary-box">${escapeHtml(item.fuyun_change_summary)}</div></section>` : ""}
+  ${platformChangesHtml(item)}
   <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
   ${item.supplemental_description ? `<section class="detail-section"><h3>用户补充说明</h3><div class="detail-description">${escapeHtml(item.supplemental_description)}</div></section>` : ""}
   ${item.work_package_path ? `<section class="detail-section"><h3>工作包</h3><div class="detail-description">${escapeHtml(item.work_package_path)}</div></section>` : ""}
@@ -331,14 +356,29 @@ function detailHtml(item) {
   ${knowledgeUsageHtml(item.knowledge_usage)}
   <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>
   ${sessionHtml(item)}
-  ${moduleHtml(item)}`;
+  ${moduleHtml(item)}
+  ${timingHtml(item.timing)}`;
+}
+
+function timingHtml(timing) {
+  if (!timing) return "";
+  const duration = (seconds) => `${Math.floor(seconds / 60)}分${Math.floor(seconds % 60)}秒`;
+  return `<section class="detail-section"><h3>执行耗时</h3><div class="detail-description">
+    Agent 执行：${duration(timing.execution_seconds)} · 人工等待：${duration(timing.human_wait_seconds)}<br>
+    其中模型响应：${duration(timing.model_seconds)}（${timing.model_turns}轮） · 代码探查：${duration(timing.code_scout_seconds)} · Reviewer：${duration(timing.reviewer_seconds)}<br>
+    定向验证：${duration(timing.verification_seconds || 0)}（${timing.verification_calls || 0}次） · 交付文件生成：${duration(timing.delivery_generation_seconds)}<br>
+    自动沉淀：${duration(timing.knowledge_capture_seconds)}<br>
+    <small>执行时间已扣除人工阻塞；并行工具按时间区间合并。${timing.missing_runs.length ? "部分运行缺少细分计时记录。" : ""}</small>
+  </div></section>`;
 }
 
 function taskResultHtml(result) {
   if (!result) return "";
   const statuses = { pending: "待补充", covered: "已覆盖", passed: "已验证", failed: "未通过", "n/a": "不适用" };
+  const runtimeStatuses = { pending: "待验证（软约束）", passed: "已验证", failed: "未通过", "n/a": "不适用（软约束）" };
   const rows = result.requirements.map((row) => `<li><strong>${escapeHtml(row.id)} · ${escapeHtml(row.requirement)}</strong><br>${escapeHtml(statuses[row.status])} · ${escapeHtml(row.entry || "入口待定位")} → ${escapeHtml(row.target || "对象待定位")}<br>${escapeHtml(row.change)}<br>验证：${escapeHtml(statuses[row.verification])}${row.evidence ? ` · ${escapeHtml(row.evidence)}` : ""}</li>`).join("");
-  return `<section class="detail-section"><details><summary>需求入口覆盖与业务验证</summary><div class="summary-box"><ul>${rows}</ul><p>业务验证：${escapeHtml(statuses[result.runtime.status])} · ${escapeHtml(result.runtime.evidence || "尚无业务执行证据")}</p>${result.issues.length ? `<p>${escapeHtml(result.issues.join("；"))}</p>` : ""}</div></details></section>`;
+  const softWarnings = result.soft_warnings || [];
+  return `<section class="detail-section"><details><summary>需求入口覆盖与业务验证</summary><div class="summary-box"><ul>${rows}</ul><p>业务验证：${escapeHtml(runtimeStatuses[result.runtime.status] || result.runtime.status)} · ${escapeHtml(result.runtime.evidence || "尚无业务执行证据")}</p>${softWarnings.length ? `<p>软提醒：${escapeHtml(softWarnings.join("；"))}</p>` : ""}${result.issues.length ? `<p>${escapeHtml(result.issues.join("；"))}</p>` : ""}</div></details></section>`;
 }
 
 function acceptanceMatrixHtml(matrix) {
@@ -353,6 +393,11 @@ function knowledgeUsageHtml(record) {
   const queries = (record.queries || []).filter((query) => query.actor !== "scout");
   const reads = (record.reads || []).filter((entry) => entry.actor !== "scout");
   const adopted = record.adopted || [];
+  const metrics = record.metrics || {};
+  const metricsHtml = `<p class="knowledge-metrics">主代理查询 ${metrics.main_query_count || 0} 次 · 回读 ${metrics.main_read_count || 0} 页 · 采用 ${metrics.adopted_count || 0} 页 · 未采用类比 ${metrics.analogy_unadopted_count || 0} 页</p>`;
+  const unclosedHtml = (record.unclosed_scout_runs || []).length
+    ? `<p class="knowledge-warning">探查未闭合：${record.unclosed_scout_runs.length} 轮有 scout 查询但没有结果记录</p>`
+    : "";
   const scoutHtml = scouts.length
     ? `<ul>${scouts.map((scout) => {
         const evidence = (scout.evidence || []).map((item) => `<li><code>${escapeHtml(item.path || "")}</code>${item.section ? ` #${escapeHtml(item.section)}` : ""}${item.relevance === "analogy" ? " <em>[类比]</em>" : ""} <small>${escapeHtml(item.point || "")}</small></li>`).join("");
@@ -369,13 +414,13 @@ function knowledgeUsageHtml(record) {
     : scouts.length ? "" : "<p>本任务尚未查询知识库。</p>";
   const readHtml = reads.length ? `<p>已读：${reads.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>${entry.section ? ` #${escapeHtml(entry.section)}` : ""}`).join("、")}</p>` : "";
   const adoptedHtml = adopted.length ? `<p>已采用：${adopted.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>${entry.section ? ` #${escapeHtml(entry.section)}` : ""}（${escapeHtml(entry.reason || "")}）`).join("、")}</p>` : "";
-  return `<section class="detail-section"><h3>知识查询轨迹</h3><div class="summary-box">${scoutHtml}${queryHtml}${readHtml}${adoptedHtml}</div></section>`;
+  return `<section class="detail-section"><h3>知识查询轨迹</h3><div class="summary-box">${metricsHtml}${unclosedHtml}${scoutHtml}${queryHtml}${readHtml}${adoptedHtml}</div></section>`;
 }
 
 function moduleHtml(item) {
   const moduleKey = item.module_key || "";
   return `<section class="module-panel"><div><span>MODULE LOCK</span><p>相同模块串行；留空时独占整个项目。</p></div>
-    <div class="module-edit"><input id="moduleKey" maxlength="160" value="${escapeHtml(moduleKey)}" placeholder="例如：出口复运匹配"><button class="runtime-button" data-module="save" data-id="${item.id}">保存模块</button></div></section>`;
+    <div class="module-edit"><input id="moduleKey" maxlength="160" value="${escapeHtml(moduleKey)}"><button class="runtime-button" data-module="save" data-id="${item.id}">保存模块</button></div></section>`;
 }
 
 function sessionHtml(item) {
@@ -394,7 +439,11 @@ function sessionHtml(item) {
 }
 
 function eventHtml(event) {
-  return `<div class="timeline-item">${escapeHtml(event.message)}<time>${new Date(event.created_at).toLocaleString("zh-CN", { hour12: false })}</time></div>`;
+  const payload = event.payload || {};
+  const reviewStatus = event.kind?.startsWith("reviewer_") && payload.standards_status
+    ? `<small>Standards ${escapeHtml(payload.standards_status)} · Spec ${escapeHtml(payload.spec_status || "-")} · 运行时 ${escapeHtml(payload.runtime_status || "-")} · 阻断 ${escapeHtml(payload.blockers || "none")}</small>`
+    : "";
+  return `<div class="timeline-item">${escapeHtml(event.message)}${reviewStatus}<time>${new Date(event.created_at).toLocaleString("zh-CN", { hour12: false })}</time></div>`;
 }
 
 function renderDescription(item) {
@@ -422,13 +471,12 @@ function renderDescription(item) {
 function actionHtml(item) {
   if (item.status === "running") {
     if (item.executor === "rclaude") return `<section class="action-panel"><h3>远端排查执行中</h3><p>rClaude 本轮按单次只读任务执行；完成后会直接归档。</p></section>`;
-    return `<section class="action-panel"><h3>补充任务信息</h3><p>补充内容会发送给当前 Pi 会话，不会重启任务或改变任务状态。</p><textarea id="workItemSupplement" rows="3" placeholder="例如：还需要覆盖泰国进口场景，按钮名称以页面实际显示为准"></textarea><div class="action-row"><button class="button primary" data-supplement="${item.id}">发送给 Pi</button></div></section>`;
+    return `<section class="action-panel"><h3>补充任务信息</h3><p>补充内容会发送给当前 Pi 会话，不会重启任务或改变任务状态。</p><textarea id="workItemSupplement" rows="3"></textarea><div class="action-row"><button class="button primary" data-supplement="${item.id}">发送给 Pi</button></div></section>`;
   }
   if (item.status === "blocked" && item.blocker) {
     const needsValue = ["input", "editor", "select"].includes(item.blocker.method);
-    const options = item.blocker.options || [];
     return `<section class="action-panel warning"><h3>${escapeHtml(item.blocker.title)}</h3><p>${escapeHtml(item.blocker.message || "Pi 正在等待你的决定。")}</p>
-      ${needsValue ? `<textarea id="blockerValue" rows="3" maxlength="500000" placeholder="${options.length ? escapeHtml(`可选：${options.join(" / ")}`) : "输入处理结果或补充信息"}"></textarea>` : ""}
+      ${needsValue ? `<textarea id="blockerValue" rows="3" maxlength="500000"></textarea>` : ""}
       <div class="action-row"><button class="button secondary" data-blocker="reject" data-id="${item.blocker.id}">拒绝</button><button class="button primary" data-blocker="approve" data-id="${item.blocker.id}">允许并继续</button></div></section>`;
   }
   if (["review", "sync_failed"].includes(item.status)) {
@@ -438,14 +486,14 @@ function actionHtml(item) {
       : "";
     if (item.status === "sync_failed") {
       return `<section class="action-panel"><h3>Redmine 同步失败</h3><p>${escapeHtml(item.error || "修改已复核通过，请重试 Redmine 同步。")}</p>
-        <textarea id="resolutionNotes" rows="4" placeholder="问题修复说明">${escapeHtml(notes)}</textarea>
-        ${item.external_id ? '<input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="实际工时（可选，不填则不登记）">' : ""}
+        <textarea id="resolutionNotes" rows="4">${escapeHtml(notes)}</textarea>
+        ${item.external_id ? '<input id="resolutionHours" type="number" min="0.1" max="24" step="0.1">' : ""}
         <div class="action-row"><button class="button secondary" data-review="approve" data-skip-redmine="true" data-id="${item.id}">完成任务，保留 Redmine 状态</button><button class="button primary" data-redmine-retry="${item.id}">重试同步</button></div></section>`;
     }
     return `<section class="action-panel review-panel"><h3>等待你的复核</h3>${failureNotice}<p>根据实际验证结果选择下一步。验证不通过时，补充信息会发送给同一个 Pi 会话继续修改。</p>
       <div class="review-choice reject-choice">
         <div class="review-choice-head"><strong>验证不通过</strong><span>填写实际现象、期望结果、复现步骤或需要补充的内容。</span></div>
-        <textarea id="reviewFeedback" rows="3" placeholder="例如：空值保存后仍提示必填；请检查草单生成场景并补充验证。"></textarea>
+        <textarea id="reviewFeedback" rows="3"></textarea>
         <div class="review-image-tools"><input id="reviewImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple><button type="button" class="runtime-button" data-review-image-select>粘贴截图或选择图片</button><span>最多 5 张，单张不超过 4 MB</span></div>
         <div id="reviewImagePreview" class="review-image-preview-list"></div>
         <div class="action-row"><button class="button secondary" data-review="reject" data-id="${item.id}">提交意见并继续修改</button></div>
@@ -453,8 +501,8 @@ function actionHtml(item) {
       <div class="review-divider"><span>或</span></div>
       <div class="review-choice approve-choice">
         <div class="review-choice-head"><strong>验证通过</strong><span>可选补充一句 Redmine 说明；留空自动使用简短完成说明。</span></div>
-        <textarea id="resolutionNotes" rows="2" placeholder="补充到 Redmine 的说明（可选）">${escapeHtml(notes)}</textarea>
-        ${item.external_id ? '<label class="redmine-sync-option"><input id="resolveRedmine" type="checkbox" checked><span><strong>同步 Redmine 为已解决</strong></span></label><input id="resolutionHours" type="number" min="0.1" max="24" step="0.1" placeholder="工时（可选）">' : ""}
+        <textarea id="resolutionNotes" rows="2">${escapeHtml(notes)}</textarea>
+        ${item.external_id ? '<label class="redmine-sync-option"><input id="resolveRedmine" type="checkbox" checked><span><strong>同步 Redmine 为已解决</strong></span></label><input id="resolutionHours" type="number" min="0.1" max="24" step="0.1">' : ""}
         <label class="redmine-sync-option"><input id="commitAndPush" type="checkbox"><span><strong>提交并推送代码</strong><small>${item.external_id ? `提交信息包含 #${item.external_id}` : "提交信息使用任务标题"}</small></span></label>
         <div class="action-row"><button class="button primary" data-review="approve" data-id="${item.id}" data-redmine="${item.external_id || ""}">通过并完成</button></div>
       </div>
@@ -568,6 +616,7 @@ async function submitTask(event) {
   const submitButton = form.querySelector('button[type="submit"], button:not([type])');
   const originalLabel = submitButton.textContent;
   const data = formJson(form);
+  data.reviewer_enabled = data.reviewer_enabled === "true";
   data.project_id = Number(data.project_id);
   data.priority = Number(data.priority);
   data.redmine_issue_id = data.redmine_issue_id ? Number(data.redmine_issue_id) : null;

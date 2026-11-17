@@ -92,6 +92,49 @@ def test_refresh_review_report_updates_pending_review(tmp_path, monkeypatch):
     assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="review_report_refreshed").count() == 1
 
 
+@pytest.mark.parametrize("with_review", [True, False])
+def test_refresh_completed_report_keeps_completion_and_review_history(tmp_path, monkeypatch, with_review):
+    from services import pi_workbench_service as pi
+
+    factory = make_session_factory()
+    db = factory()
+    completed_at = datetime(2026, 11, 13, 10, 0)
+    project = Project(name="Completed Report", repo_path=str(tmp_path))
+    item = WorkItem(id="completed", project_id=1, title="已完成任务", status="done",
+                    session_id="continued-session", result_summary="原完成报告", completed_at=completed_at)
+    run = ExecutionRun(id="completed-run", work_item_id=item.id, session_id=item.session_id,
+                       prompt="do it", status="success", final_text="原完成报告", started_at=completed_at)
+    other_run = ExecutionRun(id="other-session-run", work_item_id=item.id, session_id="other-session",
+                             prompt="do it", status="success", final_text="其他会话报告",
+                             started_at=completed_at + timedelta(hours=1))
+    db.add_all([project, item, run, other_run])
+    if with_review:
+        db.add(Review(id="approved", work_item_id=item.id, run_id=run.id, status="approved",
+                      summary="原复核报告", feedback="原复核意见"))
+    db.commit()
+    db.close()
+    monkeypatch.setattr(pi, "SessionLocal", factory)
+    monkeypatch.setattr(pi, "_latest_pi_report", lambda session_id: "续改后的完成报告")
+
+    assert pi.refresh_review_report("completed") is True
+    assert pi.refresh_review_report("completed") is False
+
+    db = factory()
+    refreshed = db.get(WorkItem, "completed")
+    assert refreshed.status == "done"
+    assert refreshed.completed_at == completed_at
+    assert refreshed.result_summary == "续改后的完成报告"
+    assert db.get(ExecutionRun, "completed-run").final_text == "续改后的完成报告"
+    assert db.get(ExecutionRun, "other-session-run").final_text == "其他会话报告"
+    if with_review:
+        review = db.get(Review, "approved")
+        assert (review.status, review.summary, review.feedback) == ("approved", "原复核报告", "原复核意见")
+    else:
+        assert db.query(Review).count() == 0
+    assert db.query(TaskEvent).filter_by(work_item_id="completed", kind="review_report_refreshed").count() == 1
+    db.close()
+
+
 def test_local_work_item_enters_queue(tmp_path):
     db = make_db()
     project = create_project(db, ProjectCreate(name="Demo", repo_path=str(tmp_path)))
@@ -104,6 +147,42 @@ def test_local_work_item_enters_queue(tmp_path):
     assert data["items"][0]["title"] == "修复校验"
     assert data["items"][0]["session_id"] is None
     assert item.mode == "investigate"
+
+
+def test_snapshot_loads_card_previews_without_detail_queries(tmp_path):
+    from sqlalchemy import event
+
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Light Board", repo_path=str(tmp_path)))
+    for index in range(4):
+        item = WorkItem(id=f"light-{index}", project_id=project.id, title=f"任务 {index}",
+                        status="review", description="说明" * 10000, result_summary="报告" * 50000)
+        db.add(item)
+        db.add(TaskEvent(work_item_id=item.id, kind="knowledge_query", message="查询",
+                         payload=json.dumps({"sources": ["证据" * 50000]})))
+    db.commit()
+    queries = []
+
+    def record_query(_connection, _cursor, statement, _parameters, _context, _many):
+        queries.append(statement)
+
+    event.listen(db.bind, "before_cursor_execute", record_query)
+    try:
+        data = snapshot(db)
+    finally:
+        event.remove(db.bind, "before_cursor_execute", record_query)
+
+    assert len(queries) == 2  # 项目、任务各一条，任务数增加不触发逐任务详情查询。
+    assert data["counts"]["review"] == 4
+    assert len(json.dumps(data).encode()) < 20000
+    for card in data["items"]:
+        assert card["description"] == "说明" * 150
+        assert card["result_summary"] == "报告" * 150
+        assert not {"review", "task_result", "knowledge_usage", "acceptance_matrix"} & card.keys()
+    detail = item_dict(db, db.get(WorkItem, "light-0"))
+    assert detail["description"] == "说明" * 10000
+    assert detail["result_summary"] == "报告" * 50000
+    assert detail["knowledge_usage"]["queries"][0]["sources"] == ["证据" * 50000]
 
 
 def test_rclaude_work_item_is_limited_to_investigation(tmp_path):
@@ -218,9 +297,22 @@ def test_workbench_prompt_requires_endpoint_release_check_and_upfront_isomorph_s
 
     assert "核对实际调用入口及发布依赖" in prompt
     assert "保留为待发布候选" in prompt
+
+
+def test_workbench_prompt_spells_out_structured_result_enum_and_failure_shape(tmp_path):
+    from services.workbench_service import build_task_prompt
+
+    project = Project(name="Result Contract Demo", repo_path=str(tmp_path))
+    item = WorkItem(id="item-result-contract", project_id=1, title="修复结果记录", mode="delivery")
+
+    prompt = build_task_prompt(item, project)
+
+    assert "runtime.method` 只能是 `none`、`api`、`business`、`manual` 之一" in prompt
+    assert "symptom" in prompt and "observed" in prompt and "source" in prompt and "decision" in prompt
+    assert "不要把说明句写进枚举字段" in prompt
     assert "开发环境平台可直接调用本地后端接口" in prompt
     assert "新增接口必须有明确的触发入口" in prompt
-    assert "分别记录代码完成、平台配置写入、接口部署、业务验证四项状态" in prompt
+    assert "在 JSON/evidence 记录实际调用入口及发布依赖" in prompt
     assert "平台回读通过不等于业务功能可用" in prompt
     assert "动手前盘点与改动目标同构或共用的关联对象" in prompt
     assert "不要等到收尾再补清单" in prompt
@@ -267,16 +359,22 @@ def test_workbench_prompt_scout_guidance_switches_for_continuation_round(tmp_pat
     fresh_prompt = build_task_prompt(fresh, project)
     rework_prompt = build_task_prompt(rework, project)
 
-    assert "开工前把任务翻译成 1-2 个具体问题" in fresh_prompt
-    assert "不要对已答问题重复探查" not in fresh_prompt
+    assert "默认由主 Agent 围绕当前对象和行为直接 `knowledge_search` 一次" in fresh_prompt
+    assert "小任务不启动开工探查子代理" in fresh_prompt
     assert "不要对已答问题重复探查" in rework_prompt
-    assert "开工前把任务翻译成 1-2 个具体问题" not in rework_prompt
+    assert "开工前把任务翻译成 1-2 个具体问题" not in fresh_prompt + rework_prompt
+    assert "没有具体入口、字段或业务约束增量就停止检索" in fresh_prompt
+    assert "未命中不是自动升级理由" in fresh_prompt
+    assert "超时或失败不重试同一问题" in fresh_prompt + rework_prompt
+    reused_prompt = build_task_prompt(rework, project, reuse_context=True)
+    assert "不重新做开工探查" in reused_prompt
+    assert "回读最相关的 1–2 篇实体页" in reused_prompt
     assert "failure_evidence" in rework_prompt
     assert "behavior_revision" in rework_prompt
     assert "runtime:" in rework_prompt and "business:" in rework_prompt
 
 
-def test_workbench_prompt_requires_homologous_object_checklist(tmp_path):
+def test_workbench_prompt_keeps_homologous_coverage_in_evidence(tmp_path):
     from services.workbench_service import build_task_prompt
 
     project = Project(name="Checklist Demo", repo_path=str(tmp_path))
@@ -284,7 +382,7 @@ def test_workbench_prompt_requires_homologous_object_checklist(tmp_path):
 
     prompt = build_task_prompt(item, project)
 
-    assert "## 同构对象清单" in prompt
+    assert "不要求同构章节" in prompt
     assert "对象 → 改/不改 → 理由" in prompt
     assert "reviewer-fuyun.md" in prompt
     assert "涉及浮云元数据或编排时" in prompt
@@ -305,7 +403,7 @@ def test_workbench_prompt_requires_clone_checklist_for_clone_wording(tmp_path):
 
     prompt = build_task_prompt(item, project)
 
-    assert "## 克隆对象清单" in prompt
+    assert "清单保存在任务结果或 evidence" in prompt
     assert "对象 → 搬/改/不搬 → 依据" in prompt
     assert "菜单入口与按钮全集（含权限码）" in prompt
 
@@ -340,9 +438,10 @@ def test_workbench_prompt_requires_structured_fuyun_changes(tmp_path):
 
     prompt = build_task_prompt(item, project)
 
-    assert "## 浮云平台变更" in prompt
-    assert "Git 代码、测试和 work/ 文件不得写入该段落" in prompt
-    assert "- 无（仅代码改动或只读排查）" in prompt
+    assert "实际平台对象名称、ID、版本及属性只在 platform_changes 维护" in prompt
+    assert "Git代码和 work/ 文件不混入" in prompt
+    assert "报告由 prepare_delivery 生成，不手写正文" in prompt
+    assert "- 无（仅代码改动或只读排查）" not in prompt
 
 
 def test_delivery_prompt_has_one_contract_for_review_and_runtime(tmp_path):
@@ -357,8 +456,8 @@ def test_delivery_prompt_has_one_contract_for_review_and_runtime(tmp_path):
     assert "完成报告前只调用一次 reviewer" in prompt
     assert "仅发生 Fuyun 写入或执行时补审计" in prompt
     assert "配置回读和离线测试只能保持 `pending`" in prompt
-    assert "完整人工步骤、输入和预期结果可进入人工复核" in prompt
-    assert "缺少人工计划则阻断" in prompt
+    assert "pending` 或有依据的 `n/a` 是开发环境业务验证软提醒" in prompt
+    assert "reviewer 不得仅因 `runtime=pending` 驳回任务" in prompt
     assert "入口、参数解包、查询接口或 SQL、校验谓词、保存回调、新增业务规则" in prompt
     assert "完成前补齐三件套和 Fuyun 审计" not in prompt
 
@@ -390,8 +489,40 @@ def test_workbench_prompt_includes_query_driven_knowledge_guidance(tmp_path):
     assert "knowledge_adopt" in prompt
     assert "探查子代理读过的不算数" in prompt
     assert "标为 analogy 的页只是其他地区/对象的类比线索" in prompt
+    assert "没有新问题或新证据时停止重复查询" in prompt
+    assert "详细步骤、输入、预期结果及未执行原因写入 runtime.evidence" in prompt
+    assert "步骤、输入和预期结果写入验证记录" not in prompt
     assert "单一事实源" in prompt
     assert "[K1]" not in prompt
+
+
+def test_knowledge_usage_summary_marks_unclosed_scout_run_and_counts_main_usage():
+    from services.workbench_service import knowledge_usage_summary
+
+    db = make_db()
+    project = Project(name="Knowledge Metrics", repo_path="/tmp/project")
+    item = WorkItem(id="item-knowledge-metrics", project_id=1, title="知识指标")
+    db.add_all([project, item])
+    db.commit()
+    add_event(db, item.id, "knowledge_query", "主代理查询", {"run_id": "run-1", "actor": "main", "question": "A"})
+    add_event(db, item.id, "knowledge_read", "主代理回读", {"run_id": "run-1", "actor": "main", "path": "wiki/demo/a.md"})
+    add_event(db, item.id, "knowledge_adopted", "采用直接页", {"run_id": "run-1", "path": "wiki/demo/a.md"})
+    add_event(db, item.id, "knowledge_query", "scout 搜索", {"run_id": "run-1", "actor": "scout", "question": "B"})
+    add_event(db, item.id, "knowledge_query", "另一轮 scout 搜索", {"run_id": "run-2", "actor": "scout", "question": "C"})
+    add_event(db, item.id, "knowledge_scout", "另一轮探查结果", {
+        "run_id": "run-2", "status": "ok", "evidence": [{"path": "wiki/other/analogy.md", "relevance": "analogy"}],
+    })
+
+    summary = knowledge_usage_summary(db, item.id)
+
+    assert summary["unclosed_scout_runs"] == ["run-1"]
+    assert summary["metrics"] == {
+        "main_query_count": 1,
+        "main_read_count": 1,
+        "adopted_count": 1,
+        "analogy_unadopted_count": 1,
+        "unclosed_scout_count": 1,
+    }
 
 
 def test_created_work_item_persists_acceptance_matrix(tmp_path):
@@ -1710,6 +1841,44 @@ def test_redmine_review_approval_resolves_issue(tmp_path, monkeypatch):
 
     assert item.status == "done"
     assert called == {"issue_id": 456, "notes": "已补充校验并验证", "hours": 1.5}
+
+
+def test_review_approval_does_not_block_pending_business_verification(tmp_path):
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Soft Runtime", repo_path=str(tmp_path)))
+    item = WorkItem(id="item-soft-runtime", project_id=project.id, title="开发环境验证", status="review", mode="change", description="修复开发环境入口")
+    run = ExecutionRun(id="run-soft-runtime", work_item_id=item.id, session_id="session-soft-runtime", prompt="do it", status="success")
+    review = Review(id="review-soft-runtime", work_item_id=item.id, run_id=run.id, status="pending", summary="实现完成，待业务验证")
+    db.add_all([item, run, review])
+    db.flush()
+    ensure_work_package(db, item, project)
+    add_event(db, item.id, "reviewer_completed", "独立复核已完成", {
+        "standards_status": "pass",
+        "spec_status": "pass",
+        "runtime_status": "pending",
+        "blockers": "none",
+    })
+    db.commit()
+
+    approve_review(db, item, ReviewApprove(resolution_notes="实现完成，开发环境业务验证待执行"))
+
+    assert item.status == "done"
+    event = db.query(TaskEvent).filter_by(work_item_id=item.id, kind="completed").one()
+    payload = json.loads(event.payload)
+    assert payload["business_verification"] == "pending"
+    assert payload["business_verification_soft"] is True
+    assert payload["completion_status"] == "completed"
+    assert payload["reviewer"] == {
+        "execution_status": "completed",
+        "approval_status": "approved",
+        "standards_status": "pass",
+        "spec_status": "pass",
+        "runtime_status": "pending",
+        "blockers": "none",
+    }
+    assert payload["business_verification_detail"] == {"status": "pending", "method": "none", "evidence": ""}
+    assert payload["task_result_issues"] == ["R1 缺少需求入口、实际对象或改动结论"]
+    assert payload["soft_warnings"]
 
 
 def test_redmine_review_approval_allows_omitting_hours(tmp_path, monkeypatch):

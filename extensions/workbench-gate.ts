@@ -4,9 +4,9 @@ import * as nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { commandConfirmationReason, investigationMutationReason, writeConfirmationReason } from "./workbench-gate-policy.mjs";
+import { commandConfirmationReason, investigationMutationReason, reviewerDisabledReason, writeConfirmationReason } from "./workbench-gate-policy.mjs";
 import { formatScoutEvidence } from "./workbench-scout-format.mjs";
-import { KNOWLEDGE_ACTOR_ENV, WORK_ITEM_ID_ENV, WORK_MODE_ENV, WORK_RUN_ID_ENV, WORKBENCH_API_ENV, WORKBENCH_MODE_ENTRY, WORKBENCH_MODE_NOTIFICATION } from "./workbench-contract.mjs";
+import { REVIEWER_ENABLED_ENV, KNOWLEDGE_ACTOR_ENV, WORK_ITEM_ID_ENV, WORK_MODE_ENV, WORK_RUN_ID_ENV, WORKBENCH_API_ENV, WORKBENCH_MODE_ENTRY, WORKBENCH_MODE_NOTIFICATION } from "./workbench-contract.mjs";
 
 const protectedTools = new Set(["resolve_redmine_issue", "resolve_redmine_issues", "log_redmine_time"]);
 
@@ -28,25 +28,27 @@ async function knowledgeRequest(path: string, body: Record<string, unknown>) {
 	return data;
 }
 
-const SCOUT_TIMEOUT_MS = 6 * 60 * 1000;
+const SCOUT_TIMEOUT_MS = 60 * 1000;
 // 只读知识探查固定使用 luna；gateway-fallback 按知识探查角色隔离，
 // 网关持续失败时 scout 直接失败并提示主代理改用 knowledge_search 直查，不切档
 const SCOUT_MODEL = "s2a/gpt-6-luna";
 // 止损（2026-09-03）：回合上限管不住并发查询量（实测单次探查 38 连查），按查询次数设预算并对
 // 连续低产出熔断。scout 每次探查独立 spawn 子进程，下面的模块级状态天然就是单次探查作用域。
-const SCOUT_SEARCH_BUDGET = 12;
-const SCOUT_LOW_YIELD_LIMIT = 3;
+const SCOUT_SEARCH_BUDGET = 4;
+const SCOUT_LOW_YIELD_LIMIT = 2;
 let scoutSearchCalls = 0;
 let scoutLowYieldStreak = 0;
+let scoutSearchStopped = false;
 const scoutSeenPaths = new Set<string>();
 const SCOUT_SYSTEM_PROMPT = `你是知识库探查子代理（scout），只回答给定的探查问题，不做任何开发工作。
 可用工具只有 knowledge_search 和 knowledge_read。工作方式：
-1. 先用 knowledge_read 读相关域的 wiki/<域>/_index.md 建立导航再进实体页；页内 [[链接]] 指针要跟进。
-2. 控制在 15 个回合内；knowledge_read 尽量带 section 只取所需章节。
-3. 结论只能建立在你读过的页上，search 摘录不能当证据。
-4. knowledge_search 总预算 ${SCOUT_SEARCH_BUDGET} 次；禁止单个词的查询（至少组合两个概念），与已发查询高度重合的换词重试无意义。
-5. 收到「低产出熔断」提示后必须停止搜索：诚实的 not_found 加具体的 searched 清单，比继续换词更有价值。
-6. 每条 evidence 必须标 relevance：direct=该页直接描述本问题涉及的对象/链路/地区的约定；analogy=其他地区、对象或场景的同类规则，仅供类比。conclusion 先写 direct 的结论；analogy 内容合并成末尾一句并注明「仅类比」，不要逐条展开。
+1. 先用 knowledge_read 读相关域的 wiki/<域>/_index.md 建立导航再进实体页；页内 [[链接]] 指针要跟进；域索引的状态规则同样适用。
+2. 检查每页 status 与 applies_to：retired 仅跟进 superseded_by；review_sources/review 只能作为未验证线索；legacy 需要当前证据，unknown 不代表通用。
+3. 只处理主 Agent 直接查询后仍需跨页归纳的具体问题；最多回读 3 篇最相关实体页，knowledge_read 尽量带 section 只取所需章节，没有具体入口、字段或业务约束增量就收敛。
+4. 结论只能建立在你读过的页上，search 摘录不能当证据。
+5. knowledge_search 总预算 ${SCOUT_SEARCH_BUDGET} 次；禁止单个词的查询（至少组合两个概念），与已发查询高度重合的换词重试无意义。
+6. 收到「低产出熔断」提示后必须停止搜索：诚实的 not_found 加具体的 searched 清单，比继续换词更有价值；知识库是持续积累的，当前找不到就收敛，不要穷举关键词。
+7. 每条 evidence 必须标 relevance：direct=该页直接描述本问题涉及的对象/链路/地区的约定；analogy=其他地区、对象或场景的同类规则，仅供类比。conclusion 先写 direct 的结论；analogy 内容合并成末尾一句并注明「仅类比」，不要逐条展开。
 最终消息必须是纯 JSON（无 markdown 围栏、无多余文字）：
 {"conclusion": "直接回答问题，≤2000字", "confidence": "high|medium|low", "not_found": false,
  "evidence": [{"path": "wiki/…", "section": "章节名或null", "point": "该页支撑结论的一句话", "relevance": "direct|analogy"}],
@@ -76,7 +78,7 @@ async function fetchPriorKnowledgeContext(): Promise<string> {
 		const readPaths: string[] = (Array.isArray(context?.read_paths) ? context.read_paths : []).map(String).filter(Boolean).slice(0, 30);
 		if (!readPaths.length) return "";
 		const reasons = new Map<string, string>(
-			(Array.isArray(context?.adopted) ? context.adopted : []).map((entry: any): [string, string] => [String(entry?.path || ""), String(entry?.reason || "")]),
+			(Array.isArray(context?.adopted) ? context.adopted : []).map((entry: any): [string, string] => [String(entry?.path || ""), String(entry?.reason || "") + (entry?.usage === "clue" ? " [仅排查线索]" : "")]),
 		);
 		const lines = readPaths.map((path) => {
 			const reason = reasons.get(path);
@@ -168,6 +170,21 @@ function parseScoutReport(text: string): Record<string, any> | null {
 
 export default function workbenchGate(pi: ExtensionAPI) {
 	let mode = process.env[WORK_MODE_ENV] || "change";
+	const reviewerEnabled = process.env[REVIEWER_ENABLED_ENV] !== "0";
+	pi.on("before_agent_start", async event => {
+		const guidance: string[] = [];
+		if (process.env.PI_SUBAGENT !== "1") {
+			guidance.push("知识检索默认轻量执行：主 Agent 直接 knowledge_search 一次，回读最相关的 1–2 篇实体页；没有具体入口、字段或业务约束增量就停止，转当前代码/配置调查。不要默认启动 knowledge_scout；只有需要跨页归纳既有设计且直接查询不足时才使用，未命中不是自动升级理由。超时或失败不重试同一问题，续跑复用已核对知识，仅出现新的具体对象或问题才补查。此策略覆盖旧会话中的开工先探查要求。");
+		}
+		if (process.env.PI_SUBAGENT !== "1") {
+			guidance.push("报告采用结果卡片，覆盖旧会话的格式要求：只留改动、验证、待办（如有）、证据，不写交付状态行。工作包 JSON 为事实源，只更新 report.change/verification/todo 的短结论；关闭独立 Reviewer 时另写 report.standards/spec 自检。prepare_delivery 生成整份报告和验收矩阵，不再手写报告正文；简单任务正文约200字。未部署或业务待验只在 todo 说明必要动作和原因；实际数据清空或不可逆风险保留一句提醒。详细需求、同构/克隆对象覆盖、人工步骤及失败过程留在原 JSON/evidence，不另整理历史，不因报告缺固定章节阻断。Standards / Spec 分开记录，独立复核结论由工作台按当前行为版本补入。acceptance 引用已有证据，不为六层新增测试；通过且内容未变不重复验证或校验。最终只回复必要待办和工作包位置，不复述报告。实际授权、平台备份、写后回读及安全门禁继续生效。");
+		}
+		guidance.push("浮云任务完成配置或后端改动后优先使用 fuyun_verify 固定验证入口，先读 /Users/gali/.pi/agent/references/fuyun-verification.md；项目差异取项目根 AGENTS.md 的 fuyun-verify 配置。复用仍有效的写后回读和测试证据，JSON 在收尾集中更新；业务写入仍走原 fuyun_execute 门禁。");
+		if (!reviewerEnabled) {
+			guidance.push("本工作台任务已关闭独立 Reviewer，此选择覆盖通用流程中的强制 reviewer 要求。不要调用 reviewer 或委派其他 Agent 代做独立复核；由主 Agent 完成 Standards / Spec 双轴自检与必要验证，注明独立复核未启用，按任务模式交人工验收或归档。");
+		}
+		if (guidance.length) return { systemPrompt: `${event.systemPrompt}\n\n${guidance.join("\n\n")}` };
+	});
 	pi.registerCommand("workbench-reload", {
 		description: "重新加载工作台扩展、Skill、Prompt 和上下文文件",
 		handler: async (_args, ctx) => {
@@ -176,6 +193,8 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
+		const reviewerReason = reviewerDisabledReason(event.toolName, event.input, reviewerEnabled);
+		if (reviewerReason) return { block: true, reason: reviewerReason };
 		if (protectedTools.has(event.toolName)) {
 			return { block: true, reason: "Redmine 状态只能在工作台复核通过后更新" };
 		}
@@ -210,7 +229,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "ask_workbench",
 		label: "请求用户处理阻塞",
-		description: "任务缺少必要信息、权限或人工决策而无法继续执行时，通过工作台向用户提问并等待回答。仅剩人工验证或业务回归时禁止使用：把待验证步骤和预期结果写入验证记录与完成报告后直接完成，交人工复核一并回归。提问开头必须先用一两句概述已完成的改动和当前卡点。",
+		description: "任务缺少必要信息、权限或人工决策而无法继续执行时，通过工作台向用户提问并等待回答。仅剩人工验证或业务回归时，把必要待办写入 JSON 的 report.todo，详细步骤、输入和预期写入 runtime.evidence 或 evidence；runtime.status 保持 pending，交人工复核。无工作包时在最终回复说明。提问开头简述已完成的改动和当前卡点。",
 		parameters: Type.Object({
 			question: Type.String({ description: "需要用户回答或处理的具体问题" }),
 		}),
@@ -224,9 +243,20 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "prepare_delivery",
+		label: "校验并生成交付材料",
+		description: "补齐任务结果 JSON 后调用：report.change/verification/todo 各写一两句，关闭独立 Reviewer 时另写 report.standards/spec 自检。统一校验需求、字段和证据，生成改动/验证/待办（如有）/证据四项短报告及验收矩阵，返回具体错误与摘要；不要手写报告。启用 Reviewer 时在其前调用，工作台收尾补入本轮双轴结论。内容未变不重复调用；check_only=true 只检查并预览，不写文件。",
+		parameters: Type.Object({ check_only: Type.Optional(Type.Boolean()) }),
+		async execute(_toolCallId, params) {
+			const result = await knowledgeRequest(`/api/workbench/items/${process.env[WORK_ITEM_ID_ENV]}/delivery/prepare`, params);
+			return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result, isError: !result.valid };
+		},
+	});
+
+	pi.registerTool({
 		name: "knowledge_search",
 		label: "查询知识库",
-		description: "根据当前任务提出具体问题，查询已编译的知识库 wiki。它只返回候选片段，关键结论仍须使用 knowledge_read 回读原文；Skill 不属于该工具的检索范围。",
+		description: "默认先用本工具围绕具体对象和行为直接查询一次，再回读最相关的 1–2 篇实体页；没有具体增量就停止，转当前代码/配置调查。sources 是有效/存量候选，review_sources 仅供排查，retired 默认排除；仅项目名匹配不算有效候选。关键结论仍须 knowledge_read 回读，Skill 不在检索范围。",
 		parameters: Type.Object({
 			question: Type.String({ description: "要向知识库提出的具体问题" }),
 			domains: Type.Optional(Type.Array(Type.String({ description: "可选知识域目录名，例如 _fuyun 或客户实例域" }))),
@@ -234,23 +264,28 @@ export default function workbenchGate(pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params) {
 			const isScout = process.env[KNOWLEDGE_ACTOR_ENV] === "scout";
+			if (isScout && scoutSearchStopped) {
+				return { content: [{ type: "text", text: `知识库连续 ${SCOUT_LOW_YIELD_LIMIT} 次查询没有发现新页面，已停止继续探查。请基于已有证据收敛；证据不足就 not_found=true。` }] };
+			}
 			if (isScout && scoutSearchCalls >= SCOUT_SEARCH_BUDGET) {
 				return { content: [{ type: "text", text: `查询预算（${SCOUT_SEARCH_BUDGET} 次）已用完。停止搜索，基于已读页收敛结论；证据不足就 not_found=true，并在 searched 里列出已查关键词。` }] };
 			}
+			if (isScout) scoutSearchCalls += 1;
 			try {
 				const result = await knowledgeRequest(`/api/workbench/items/${process.env[WORK_ITEM_ID_ENV]}/knowledge/search`, params as Record<string, unknown>);
 				let text = JSON.stringify(result, null, 2);
 				if (isScout) {
-					scoutSearchCalls += 1;
-					const paths = (Array.isArray((result as any).sources) ? (result as any).sources : [])
+					const paths = [...(Array.isArray((result as any).sources) ? (result as any).sources : []),
+						...(Array.isArray((result as any).review_sources) ? (result as any).review_sources : [])]
 						.map((source: any) => String(source?.path || ""))
 						.filter(Boolean);
 					const freshCount = paths.filter((path: string) => !scoutSeenPaths.has(path)).length;
 					for (const path of paths) scoutSeenPaths.add(path);
-					if (freshCount === 0 || paths.length <= 2) scoutLowYieldStreak += 1;
+					if (freshCount === 0) scoutLowYieldStreak += 1;
 					else scoutLowYieldStreak = 0;
 					const lines: string[] = [];
 					if (scoutLowYieldStreak >= SCOUT_LOW_YIELD_LIMIT) {
+						scoutSearchStopped = true;
 						lines.push(`⚠️ 低产出熔断：连续 ${scoutLowYieldStreak} 次查询未产出新知识页，该主题很可能无知识库覆盖。停止换词重试，转为回读已有最相关页或直接 not_found 收尾。`);
 					}
 					lines.push(text, `[预算] 已用 ${scoutSearchCalls}/${SCOUT_SEARCH_BUDGET}`);
@@ -266,7 +301,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "knowledge_read",
 		label: "读取知识原文",
-		description: "读取 wiki/ 下的知识页或指定章节。",
+		description: "读取 wiki/ 下的知识页或指定章节，同时返回整页状态、适用范围和替代来源；retired 仅供历史查阅，review 仅作线索。",
 		parameters: Type.Object({
 			path: Type.String({ description: "知识页相对路径，例如 wiki/_fuyun/表模型写入.md" }),
 			section: Type.Optional(Type.String({ description: "可选的 Markdown 标题，不含 #" })),
@@ -284,10 +319,11 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "knowledge_adopt",
 		label: "标记采用知识",
-		description: "仅在已读取的知识页实际影响当前任务结论或实现时调用，说明采用了什么。",
+		description: "仅在已读取的知识页实际影响当前任务结论或实现时调用；retired 禁止采用，review 只能以 usage=clue 记录线索。",
 		parameters: Type.Object({
 			path: Type.String({ description: "已通过 knowledge_read 读取的知识页路径" }),
-			reason: Type.String({ description: "该页对当前任务产生的具体影响" }),
+			reason: Type.String({ description: "该页对当前任务产生的具体影响及适用范围核对依据" }),
+			usage: Type.Optional(Type.Union([Type.Literal("rule"), Type.Literal("clue")], { description: "默认 rule；review 页仅允许 clue，表示排查线索" })),
 			section: Type.Optional(Type.String({ description: "采用的 Markdown 章节标题，不含 #" })),
 			read_hash: Type.Optional(Type.String({ description: "knowledge_read 返回的 read_hash，用于关联实际读过的版本" })),
 		}),
@@ -305,7 +341,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 		name: "knowledge_scout",
 		label: "知识库探查",
 		description:
-			"把开放性问题（既有约定、已知坑、同类改动先例）交给探查子代理：它在知识库里搜索并回读原文，返回结论与证据页，耗时约 3-6 分钟。已知实体锚点（表名/编码/接口名）请直接用 knowledge_search。",
+			"仅在主 Agent 已直接查询、但仍需跨页归纳既有设计时使用，不是默认开工步骤；未命中不自动升级探查。60 秒预算、最多 4 次搜索，找不到就收敛；超时或失败不重试同一问题，转当前代码/配置调查。已知对象、字段或接口请直接 knowledge_search 并回读最相关的 1–2 篇实体页。",
 		parameters: Type.Object({
 			question: Type.String({ description: "要探查的具体问题" }),
 			domains: Type.Optional(Type.Array(Type.String({ description: "可选知识域目录名，例如 _fuyun 或客户实例域" }))),
@@ -317,7 +353,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 			let report: Record<string, any> = {};
 			if (status === "ok") {
 				const parsed = parseScoutReport(outcome.finalText);
-				if (parsed) report = parsed;
+				if (parsed && Array.isArray(parsed.evidence) && parsed.evidence.every((item: any) => item && ["direct", "analogy"].includes(item.relevance))) report = parsed;
 				else status = "invalid_output";
 			}
 			const evidence = (Array.isArray(report.evidence) ? report.evidence : [])
@@ -327,7 +363,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 					path: String(item.path),
 					section: item.section ? String(item.section) : null,
 					point: String(item.point || "见该页").slice(0, 500),
-					relevance: item.relevance === "analogy" ? "analogy" : "direct",
+				relevance: item.relevance,
 				}));
 			const payload = {
 				question,

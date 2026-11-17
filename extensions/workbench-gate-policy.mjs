@@ -1,6 +1,15 @@
 import os from "node:os";
 import path from "node:path";
 
+export function reviewerDisabledReason(toolName, input, enabled) {
+	if (enabled || toolName !== "subagent") return undefined;
+	const requests = [input, ...(input.tasks || []), ...(input.chain || [])];
+	if (requests.some(request => request.agent === "reviewer")) {
+		return "本任务已关闭独立 Reviewer，请由主 Agent 完成 Standards / Spec 自检后交人工验收。";
+	}
+	return undefined;
+}
+
 // 收窄版（2026-08-14）：install 类与裸 ssh/scp/rsync 放行——危险载荷（ssh 内含 rm -rf 等）
 // 已由 gali-workflow 的 isDangerous 对整条命令兜底；rsync 仅在带 --delete 时确认。
 const guardedCommands = [

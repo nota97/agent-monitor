@@ -46,6 +46,7 @@ def test_contract_shape():
         "workbench_api",
         "work_run_id",
         "knowledge_actor",
+        "reviewer_enabled",
     }
     assert set(CONTRACT["reserved_env_keys"]) <= set(CONTRACT["env"])
     assert set(CONTRACT["gate_env_keys"]) <= set(CONTRACT["env"])
@@ -137,3 +138,13 @@ def test_workbench_contract_mjs_loads_and_matches_json():
         assert payload["notification"] == CONTRACT["notifications"]["mode_change"]
         assert payload["work_mode_env"] == CONTRACT["env"]["work_mode"]
         assert payload["contract"] == CONTRACT
+
+
+def test_pi_reviewer_gate_requires_matrix_for_structured_work_packages():
+    source = GALI_WORKFLOW_TS.read_text(encoding="utf-8")
+    reviewer = (Path.home() / ".pi/agent/agents/reviewer.md").read_text(encoding="utf-8")
+
+    assert "function acceptanceMatrixErrors" in source
+    assert 'join(packagePath, "验收矩阵.md")' in source
+    assert "验收矩阵见" in source
+    assert "结构化工作包缺少矩阵时报告阻断" in reviewer

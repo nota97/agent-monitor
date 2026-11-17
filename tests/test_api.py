@@ -28,8 +28,8 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20261023-2" in page.text
-    assert "workbench.css?v=20261023-1" in page.text
+    assert "workbench.js?v=20261113-reviewer-option" in page.text
+    assert "workbench.css?v=20261113-report-refresh-footer" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
     assert 'id="createFromTemplate"' in page.text
@@ -46,9 +46,8 @@ def test_workbench_page_and_snapshot():
     assert 'id="reviewFeedback"' in script.text
     assert 'id="reviewImageInput"' in script.text
     assert "请填写本次实际工时" not in script.text
-    assert "实际工时（可选，不填则不登记）" in script.text
+    assert 'id="resolutionHours" type="number" min="0.1" max="24" step="0.1"' in script.text
     assert 'id="resolutionNotes" rows="2"' in script.text
-    assert "补充到 Redmine 的说明（可选）" in script.text
     assert "可选补充一句 Redmine 说明" in script.text
     assert 'id="resolveRedmine"' in script.text
     assert "resolve_redmine: resolveRedmine" in script.text

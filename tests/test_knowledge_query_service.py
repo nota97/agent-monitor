@@ -163,7 +163,7 @@ def test_scout_report_requires_scout_read_evidence(tmp_path, monkeypatch):
         question="保存有什么坑？",
         status="ok",
         conclusion="必须绑定 callback",
-        evidence=[KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="支撑点")],
+        evidence=[KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="支撑点", relevance="direct")],
     )
     with pytest.raises(HTTPException) as exc:
         report_item_knowledge_scout("item-scout", report, session)
@@ -184,6 +184,8 @@ def test_scout_evidence_relevance_accepts_analogy_and_rejects_unknown_values():
     assert KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="类比", relevance="analogy").relevance == "analogy"
     with pytest.raises(ValidationError):
         KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="x", relevance="maybe")
+    with pytest.raises(ValidationError):
+        KnowledgeScoutEvidence(path="wiki/demo/规则.md", point="未填写相关性")
 
 
 def test_scout_negative_conclusion_requires_searched_scope(tmp_path):
@@ -326,3 +328,30 @@ def test_adopt_legacy_read_requires_reread_and_full_read_allows_section(tmp_path
         adopt_item_knowledge("item-legacy", KnowledgeAdoptRequest(path=path, reason="采用历史约束"), session)
     read_item_knowledge("item-legacy", KnowledgeReadRequest(path=path), session)
     assert adopt_item_knowledge("item-legacy", KnowledgeAdoptRequest(path=path, section="保存", reason="采用保存约束"), session) == {"success": True}
+
+
+@pytest.mark.parametrize("identity", ["innolight", "旭创科技", "客户知识域"])
+def test_project_identity_alone_cannot_turn_unknown_object_into_a_hit(tmp_path, monkeypatch, identity):
+    root = tmp_path / "vault"
+    domain = root / "wiki" / "客户知识域"
+    domain.mkdir(parents=True)
+    (root / "scripts").mkdir()
+    (root / "scripts" / "domain-overrides.json").write_text('{"innolight": "客户知识域"}', encoding="utf-8")
+    for name, status in [("有效.md", "active"), ("待复核.md", "review")]:
+        (domain / name).write_text(
+            f"---\nstatus: {status}\nverified_on: 2026-11-13\napplies_to:\n"
+            "  project: innolight\n  environment: dev\n  version: unknown\n---\n"
+            "# innolight 旭创科技 客户知识域\nbeforeSave 回调规则。", encoding="utf-8")
+    monkeypatch.setattr("services.knowledge_query_service.get_settings", _settings(root))
+    project = Project(name="旭创科技", repo_path="/projects/innolight")
+
+    missing = search_knowledge(project, f"{identity} ZZZ_KNOWLEDGE_ABSENT_20261113")
+    assert missing["sources"] == []
+    assert missing["review_sources"] == []
+    assert missing["search_roots"] == ["wiki/客户知识域"]
+    assert search_knowledge(project, identity)["sources"] == []
+
+    matched = search_knowledge(project, f"{identity} beforeSave")
+    assert [row["path"] for row in matched["sources"]] == ["wiki/客户知识域/有效.md"]
+    assert [row["path"] for row in matched["review_sources"]] == ["wiki/客户知识域/待复核.md"]
+    assert matched["sources"][0]["matched_terms"] == ["beforesave"]

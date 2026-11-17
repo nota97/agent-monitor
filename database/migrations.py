@@ -30,11 +30,17 @@ def _add_work_item_executor(connection: Connection) -> None:
         connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN executor VARCHAR(20) NOT NULL DEFAULT 'pi'")
 
 
+def _add_work_item_reviewer_enabled(connection: Connection) -> None:
+    if not _has_column(connection, "work_items", "reviewer_enabled"):
+        connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN reviewer_enabled BOOLEAN NOT NULL DEFAULT 1")
+
+
 MIGRATIONS = [
     (1, _add_work_item_module_key),
     (2, _add_work_item_mode_and_package_path),
     (3, _add_work_item_acceptance_matrix),
     (4, _add_work_item_executor),
+    (5, _add_work_item_reviewer_enabled),
 ]
 
 

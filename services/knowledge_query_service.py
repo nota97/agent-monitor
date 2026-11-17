@@ -9,6 +9,7 @@ from pathlib import Path
 
 from models.workbench import Project
 from settings import get_settings
+from services.knowledge_metadata import parse_knowledge_metadata
 
 
 _CHINESE_RUN = re.compile(r"[\u4e00-\u9fff]{2,}")
@@ -29,14 +30,18 @@ _MAX_READ_CHARS = 30_000
 
 def search_knowledge(project: Project, question: str, domains: list[str] | None = None, limit: int = 5) -> dict:
     root = Path(get_settings().workbench.knowledge_base_path).expanduser()
-    terms = _query_terms(question)
     roots = _knowledge_roots(root, project, domains)
+    # 项目身份只限定范围，不作为业务内容命中的依据。
+    project_names = [Path(project.repo_path).name, getattr(project, "name", "") or ""]
+    project_names.extend(path.name for path in roots if not path.name.startswith("_"))
+    project_terms = {term for name in project_names for term in _query_terms(name)}
+    terms = [term for term in _query_terms(question) if term not in project_terms]
     if not root.is_dir() or not terms:
-        return {"question": question, "query_terms": terms, "search_roots": _relative_roots(root, roots), "truncated_roots": [], "sources": []}
+        return {"question": question, "query_terms": terms, "search_roots": _relative_roots(root, roots), "truncated_roots": [], "sources": [], "review_sources": []}
 
     documents, truncated_roots = _knowledge_documents(root, roots)
     if not documents:
-        return {"question": question, "query_terms": terms, "search_roots": _relative_roots(root, roots), "truncated_roots": truncated_roots, "sources": []}
+        return {"question": question, "query_terms": terms, "search_roots": _relative_roots(root, roots), "truncated_roots": truncated_roots, "sources": [], "review_sources": []}
 
     document_frequency = Counter(
         term
@@ -62,20 +67,26 @@ def search_knowledge(project: Project, question: str, domains: list[str] | None 
                 "score": round(score, 3),
                 "updated_at": document["updated_at"],
                 "generic": _is_generic_page(document["file"].name),
+                **document["metadata"],
             }
         )
 
-    entity_candidates = [candidate for candidate in candidates if not candidate.pop("generic")]
-    ranked = entity_candidates or candidates
-    sources = sorted(ranked, key=lambda candidate: (-candidate["score"], candidate["path"]))[: max(1, min(limit, _MAX_RESULTS))]
-    for source in sources:
-        source["match_reason"] = f"命中：{'、'.join(source['matched_terms'])}"
+    def rank(group):
+        entities = [candidate for candidate in group if not candidate["generic"]]
+        ranked = sorted(entities or group, key=lambda candidate: (-candidate["score"], candidate["path"]))
+        results = ranked[: max(1, min(limit, _MAX_RESULTS))]
+        for source in results:
+            source.pop("generic", None)
+            source["match_reason"] = f"命中：{'、'.join(source['matched_terms'])}"
+        return results
+
     return {
         "question": question,
         "query_terms": terms,
         "search_roots": _relative_roots(root, roots),
         "truncated_roots": truncated_roots,
-        "sources": sources,
+        "sources": rank([candidate for candidate in candidates if candidate["status"] != "review"]),
+        "review_sources": rank([candidate for candidate in candidates if candidate["status"] == "review"]),
     }
 
 
@@ -91,7 +102,8 @@ def read_knowledge(path: str, section: str | None = None) -> dict:
     except OSError as exc:
         raise ValueError(f"无法读取知识页：{exc}") from exc
 
-    selected = _section_content(content, section) if section else content
+    metadata, body = parse_knowledge_metadata(content)
+    selected = _section_content(body, section) if section else content
     truncated = len(selected) > _MAX_READ_CHARS
     return {
         "path": str(target.relative_to(root)),
@@ -100,6 +112,7 @@ def read_knowledge(path: str, section: str | None = None) -> dict:
         "content": selected[:_MAX_READ_CHARS],
         "truncated": truncated,
         "updated_at": stat.st_mtime_ns,
+        **metadata,
     }
 
 
@@ -152,6 +165,18 @@ def _knowledge_documents(root: Path, roots: list[Path]) -> tuple[list[dict], lis
                 content = path.read_text(encoding="utf-8")
             except OSError:
                 continue
+            metadata, content = parse_knowledge_metadata(content)
+            if metadata["status"] == "retired":
+                continue
+            if _is_generic_page(path.name):
+                # 历史/待复核导航不作为默认全文候选，避免索引兜底再次带回失效结论。
+                for section in ("历史留档", "待复核"):
+                    try:
+                        content = content.replace(_section_content(content, section), "")
+                    except ValueError:
+                        pass
+            if not content.strip():
+                continue
             seen.add(resolved)
             documents.append(
                 {
@@ -160,6 +185,7 @@ def _knowledge_documents(root: Path, roots: list[Path]) -> tuple[list[dict], lis
                     "path": str(path.relative_to(root)),
                     "content": content,
                     "content_lower": content.lower(),
+                    "metadata": metadata,
                     "updated_at": stat.st_mtime_ns,
                 }
             )

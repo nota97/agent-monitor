@@ -14,5 +14,6 @@ export const WORK_MODE_ENV = contract.env.work_mode;
 export const WORK_ITEM_ID_ENV = contract.env.work_item_id;
 export const WORKBENCH_API_ENV = contract.env.workbench_api;
 export const WORK_RUN_ID_ENV = contract.env.work_run_id;
+export const REVIEWER_ENABLED_ENV = contract.env.reviewer_enabled;
 export const KNOWLEDGE_ACTOR_ENV = contract.env.knowledge_actor;
 export default contract;

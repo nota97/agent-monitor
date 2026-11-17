@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Agent Workbench</title>
-  <link rel="stylesheet" href="/static/workbench.css?v=20261023-1">
+  <link rel="stylesheet" href="/static/workbench.css?v=20261113-report-refresh-footer">
 </head>
 <body>
   <div class="wallpaper" aria-hidden="true"></div>
@@ -95,12 +95,12 @@
   <dialog id="projectDialog" class="modal">
     <form id="projectForm">
       <div class="modal-head"><div><small>PROJECT</small><h2>添加项目</h2></div><button type="button" class="icon-button" data-close>×</button></div>
-      <label>项目名称<input name="name" required maxlength="100" placeholder="例如：关务工作台"></label>
+      <label>项目名称<input name="name" required maxlength="100"></label>
       <label class="project-template-option"><input id="createFromTemplate" name="create_from_template" type="checkbox" checked><span><strong>用开发模板创建</strong><small>执行 new-dev-project，并自动登记到工作台</small></span></label>
-      <label id="directoryNameField">目录名称 <small>英文简称，用于创建项目路径</small><input name="directory_name" required maxlength="100" placeholder="例如：customs-workbench"></label>
+      <label id="directoryNameField">目录名称 <small>英文简称，用于创建项目路径</small><input name="directory_name" required maxlength="100"></label>
       <label id="projectTypeField">项目类型<select name="project_type"><option value="general">通用</option><option value="fuyun" selected>Fuyun</option><option value="xdo">XDO</option></select></label>
-      <label id="projectPathField" class="hidden">已有代码目录<input name="repo_path" placeholder="/path/to/project"></label>
-      <label>Redmine 项目标识 <small>可选</small><input name="redmine_project_id" placeholder="例如：gw3"></label>
+      <label id="projectPathField" class="hidden">已有代码目录<input name="repo_path"></label>
+      <label>Redmine 项目标识 <small>可选</small><input name="redmine_project_id"></label>
       <label>标识颜色<input name="color" type="color" value="#0a84ff"></label>
       <p class="form-error" role="alert"></p>
       <div class="modal-actions"><button type="button" class="button secondary" data-close>取消</button><button class="button primary">创建项目</button></div>
@@ -112,20 +112,21 @@
       <div class="modal-head"><div><small>NEW WORK ITEM</small><h2>添加待办任务</h2></div><button type="button" class="icon-button" data-close>×</button></div>
       <label>所属项目<input id="selectedTaskProject" class="hidden" readonly><select name="project_id" id="taskProject" required></select></label>
       <div class="split-fields">
-        <label>Redmine 编号 <small>可选</small><input name="redmine_issue_id" type="number" min="1" placeholder="12345"></label>
+        <label>Redmine 编号 <small>可选</small><input name="redmine_issue_id" type="number" min="1"></label>
         <label>优先级<select name="priority"><option value="80">高</option><option value="50" selected>普通</option><option value="20">低</option></select></label>
       </div>
       <label>执行方式<select id="taskMode" name="mode"><option value="investigate" selected>探索排查（只读，完成后直接归档）</option><option value="change">普通变更（保留 Git 基线并人工复核）</option><option value="delivery">正式交付（完整工作包与复核）</option></select></label>
+      <label>独立 Reviewer<select name="reviewer_enabled"><option value="true" selected>启用（默认）</option><option value="false">关闭（仅主 Agent 自检）</option></select><small>与执行方式独立；关闭后仍需人工验收，探索排查按原流程直接归档。</small></label>
       <label>执行器<select id="taskExecutor" name="executor"><option value="pi" selected>Pi</option><option value="rclaude">rClaude（远端只读排查）</option></select></label>
-      <label>模块锁 <small>Fuyun 建议填写；留空则独占整个项目</small><input name="module_key" maxlength="160" placeholder="例如：出口复运匹配"></label>
-      <label>本地任务标题 <small>填写 Redmine 编号时可留空</small><input name="title" maxlength="300" placeholder="修复导入校验问题"></label>
-      <label>任务说明 <small>填写 Redmine 编号时作为补充说明</small><textarea name="description" rows="5" placeholder="补充目标、验收条件和必要背景"></textarea></label>
+      <label>模块锁 <small>Fuyun 建议填写；留空则独占整个项目</small><input name="module_key" maxlength="160"></label>
+      <label>本地任务标题 <small>填写 Redmine 编号时可留空</small><input name="title" maxlength="300"></label>
+      <label>任务说明 <small>填写 Redmine 编号时作为补充说明</small><textarea name="description" rows="5"></textarea></label>
       <p class="form-error" role="alert"></p>
       <div class="modal-actions"><button type="button" class="button secondary" data-close>取消</button><button class="button primary">加入队列</button></div>
     </form>
   </dialog>
 
   <div id="toast" class="toast" role="status"></div>
-  <script src="/static/workbench.js?v=20261023-2" defer></script>
+  <script src="/static/workbench.js?v=20261113-reviewer-option" defer></script>
 </body>
 </html>

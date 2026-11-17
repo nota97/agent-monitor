@@ -54,6 +54,31 @@ def test_original_requirements_include_independent_button(task):
     assert [r["requirement"] for r in result["requirements"]] == ["表体编辑校验", "回填 BOI 项目代码按钮", "批量导入校验"]
     assert all(r["status"] == "pending" for r in result["requirements"])
     assert item_dict(db, item)["task_result"]["runtime"]["status"] == "pending"
+    assert item_dict(db, item)["task_result"]["soft_warnings"]
+
+
+def test_pending_business_verification_is_soft_warning(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    result["runtime"] = dict(status="pending", method="manual", evidence="开发环境账号暂不可用，补充人工步骤见完成报告")
+    save(package, result)
+
+    record_task_result(db, item, package, "run-soft")
+
+    summary = task_result_summary(db, item)
+    assert summary["issues"] == []
+    assert summary["soft_warnings"] == ["开发环境业务验证待执行；该状态不阻塞复核或任务完成"]
+
+
+def test_failed_business_verification_is_recorded_as_hard_issue(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    result["runtime"] = dict(status="failed", method="business", evidence="business: 开发环境真实入口返回错误")
+    save(package, result)
+
+    record_task_result(db, item, package, "run-failed")
+
+    assert "开发环境业务验证失败" in task_result_summary(db, item)["issues"]
 
 
 @pytest.mark.parametrize("mutation", ["delete", "replace", "duplicate", "identity"])
@@ -110,6 +135,154 @@ def test_platform_objects_accumulate_and_rollback_replaces_same_object(task):
     assert {r["target"]: r["status"] for r in detail["task_result"]["platform_changes"]} == {"view:123": "reverted", "flow:456": "applied"}
     assert "已回滚" in detail["fuyun_change_summary"]
     assert "flow:456" in detail["fuyun_change_summary"]
+
+
+def test_platform_change_evidence_array_is_normalized_and_displayed(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    first = package / "evidence" / "first.json"
+    second = package / "evidence" / "second.json"
+    first.write_text("{}")
+    second.write_text("{}")
+    result["platform_changes"] = [{
+        "target": "view:123",
+        "name": "实际账单列表",
+        "change": "新增回查状态列",
+        "status": "applied",
+        "evidence": ["evidence/first.json", "evidence/second.json"],
+    }]
+    save(package, result)
+
+    record_task_result(db, item, package, "run-array-evidence")
+
+    detail = item_dict(db, item)
+    assert detail["task_result"]["platform_changes"][0]["evidence"] == "evidence/first.json;evidence/second.json"
+    assert "新增回查状态列" in detail["fuyun_change_summary"]
+    assert db.query(TaskEvent).filter_by(kind="task_result_warning").count() == 0
+
+
+def test_requirement_line_endings_do_not_reject_platform_changes(task):
+    db, _, _, item, package = task
+    item.description = "第一行\r\n第二行"
+    prepare_task_result(db, item, package)
+    result = cover(load(package))
+    result["requirements"][0]["requirement"] = "第一行\n第二行"
+    result["platform_changes"] = [change(package, "businessItem:123")]
+    save(package, result)
+
+    record_task_result(db, item, package, "run-newlines")
+
+    assert len(item_dict(db, item)["fuyun_changes"]) == 1
+    assert db.query(TaskEvent).filter_by(kind="task_result_warning").count() == 0
+
+
+def test_platform_change_passed_status_is_normalized(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    result["platform_changes"] = [change(package, "form:123") | {"status": "passed"}]
+    save(package, result)
+
+    record_task_result(db, item, package, "run-passed-status")
+
+    detail = item_dict(db, item)
+    assert detail["task_result"]["platform_changes"][0]["status"] == "applied"
+    assert detail["fuyun_changes"][0]["status"] == "已变更"
+    assert db.query(TaskEvent).filter_by(kind="task_result_warning").count() == 0
+
+
+def test_platform_code_and_code_diff_survive_recording(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    result["platform_changes"] = [change(package, "form:123") | {
+        "code": "thaDecIListEdit", "code_path": "formModel.curr.sql",
+        "code_before": "select rate order by date desc", "code_after": "select rate where month = current_month",
+    }]
+    save(package, result)
+    record_task_result(db, item, package, "run-code-diff")
+    row = item_dict(db, item)["fuyun_changes"][0]
+    assert row["code"] == "thaDecIListEdit"
+    assert row["code_path"] == "formModel.curr.sql"
+    assert row["code_before"] == "select rate order by date desc"
+    assert row["code_after"] == "select rate where month = current_month"
+    assert load(package)["platform_changes"][0]["code"] == "thaDecIListEdit"
+
+
+@pytest.mark.parametrize("before,after,expected", [(None, None, ("", "")), (0, 116, ("0", "116"))])
+def test_platform_versions_accept_null_and_numbers(task, before, after, expected):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    result["platform_changes"] = [change(package, "form:123") | {
+        "version_before": before, "version_after": after,
+    }]
+    save(package, result)
+    record_task_result(db, item, package, "run-versions")
+    row = item_dict(db, item)["task_result"]["platform_changes"][0]
+    assert (row["version_before"], row["version_after"]) == expected
+    assert db.query(TaskEvent).filter_by(kind="task_result_warning").count() == 0
+
+
+def test_invalid_result_is_sent_back_then_accepted_after_repair(task):
+    from unittest.mock import Mock
+    from services.pi_workbench_service import PiRuntime
+
+    db, _, project, item, package = task
+    run = ExecutionRun(id="run-repair", work_item_id=item.id, session_id="session", prompt="task")
+    db.add(run)
+    db.commit()
+    result = cover(load(package))
+    result["requirements"][0]["requirement"] = "被替换的需求"
+    save(package, result)
+    runtime = PiRuntime(item.id, run.id, project, "session", "task")
+    runtime.send = Mock()
+    runtime._fail = Mock()
+    assert runtime._check_task_result(db, item, run) is False
+    assert "需求条目被遗漏" in runtime.send.call_args.args[0]["message"]
+    assert not runtime.settled
+    result["requirements"][0]["requirement"] = "表体编辑校验"
+    save(package, result)
+    assert runtime._check_task_result(db, item, run) is True
+    runtime._fail.assert_not_called()
+
+
+def test_result_repair_stops_after_two_attempts(task):
+    from unittest.mock import Mock
+    from services.pi_workbench_service import PiRuntime
+
+    db, _, project, item, package = task
+    run = ExecutionRun(id="run-repair-limit", work_item_id=item.id, session_id="session", prompt="task")
+    db.add(run)
+    db.commit()
+    result = load(package)
+    result["work_item_id"] = "wrong-item"
+    save(package, result)
+    runtime = PiRuntime(item.id, run.id, project, "session", "task")
+    runtime.send = Mock()
+    runtime._fail = Mock()
+    for _ in range(3):
+        assert runtime._check_task_result(db, item, run) is False
+    assert runtime.send.call_count == 2
+    runtime._fail.assert_called_once()
+
+
+def test_platform_change_details_formats_legacy_dict_strings():
+    from services.task_result_service import platform_change_details
+
+    rows = platform_change_details({"platform_changes": [{
+        "name": "实际账单", "target": "view:123", "status": "applied",
+        "change": "{'default': '0', 'mapping': {'0': '未发起', '1': '待获取 PMR'}, 'button_script_unchanged': True}",
+        "version_before": "", "version_after": "{'before': 0, 'after': 2, 'basis': '实际回读'}",
+        "evidence": "evidence/before.json;evidence/after.json",
+    }]})
+
+    assert rows[0]["description"] == ""
+    assert rows[0]["properties"] == [
+        {"label": "默认值", "value": "0"},
+        {"label": "状态映射", "value": "0：未发起；1：待获取 PMR"},
+        {"label": "按钮脚本保持不变", "value": "是"},
+    ]
+    assert rows[0]["version"] == "0 → 2"
+    assert rows[0]["version_basis"] == "实际回读"
+    assert len(rows[0]["evidence"]) == 2
 
 
 @pytest.mark.parametrize("evidence", ["../outside.json", "evidence/missing.json", "linked"])
@@ -238,13 +411,67 @@ def test_behavior_revision_accepts_structured_failure_evidence(task):
     assert "行为版本已变化但缺少重复失败取证记录" not in task_result_summary(db, item)["issues"]
 
 
-def test_report_refresh_updates_structured_result_even_when_markdown_is_unchanged(task, monkeypatch):
+def test_freeform_runtime_and_failure_evidence_are_normalized(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    result["behavior_revision"] = 2
+    result["runtime"] = {
+        "status": "pending",
+        "method": "manual business regression required",
+        "evidence": "人工回归待执行",
+    }
+    result["failure_evidence"] = [
+        {
+            "symptom": "接口返回 500",
+            "observation": "实际请求返回 500",
+            "source": "evidence/runtime.json",
+            "decision": "保留 pending",
+        },
+        "第二次失败记录",
+    ]
+    save(package, result)
+
+    assert record_task_result(db, item, package, "run-normalize") is True
+    summary = task_result_summary(db, item)
+    assert summary["runtime"]["method"] == "manual"
+    assert summary["failure_evidence"][0]["observed"] == "实际请求返回 500"
+    assert summary["failure_evidence"][1]["source"] == "任务结果.json（原始文本）"
+    assert summary["issues"] == []
+    assert any("归一化" in note for note in summary["normalization_notes"])
+    assert json.loads((package / RESULT_FILE).read_text())["runtime"]["method"] == "manual"
+
+
+def test_platform_change_aliases_are_normalized(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    evidence = package / "evidence" / "view-final.json"
+    evidence.write_text("{}")
+    result["platform_changes"] = [{
+        "type": "view",
+        "name": "demoView",
+        "id": "123",
+        "version": 9,
+        "attributes": "新增 original_po 查询列",
+        "evidence": "evidence/view-final.json",
+    }]
+    save(package, result)
+
+    assert record_task_result(db, item, package, "run-platform-alias") is True
+    stored = task_result_summary(db, item)
+    assert stored["platform_changes"][0]["target"] == "view:123"
+    assert stored["platform_changes"][0]["change"] == "新增 original_po 查询列"
+    assert stored["platform_changes"][0]["version_after"] == "9"
+
+
+@pytest.mark.parametrize("status", ["review", "done"])
+def test_report_refresh_updates_structured_result_even_when_markdown_is_unchanged(task, monkeypatch, status):
     from services import pi_workbench_service as pi
 
     db, factory, _, item, package = task
-    item.status = "review"
+    item.status = status
     item.session_id = "session"
     item.result_summary = "同一报告"
+    db.add(ExecutionRun(id="run-1", work_item_id=item.id, session_id=item.session_id, prompt="do it", status="success"))
     db.add(Review(id="refresh", work_item_id=item.id, run_id="run-1", status="pending", summary="同一报告"))
     db.commit()
     monkeypatch.setattr(pi, "SessionLocal", factory)

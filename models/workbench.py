@@ -40,6 +40,7 @@ class WorkItem(Base):
     status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
     mode: Mapped[str] = mapped_column(String(20), default="investigate", index=True)
     executor: Mapped[str] = mapped_column(String(20), default="pi", index=True)
+    reviewer_enabled: Mapped[bool] = mapped_column(default=True, server_default="1")
     priority: Mapped[int] = mapped_column(Integer, default=50, index=True)
     module_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
     work_package_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

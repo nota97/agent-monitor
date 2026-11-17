@@ -11,10 +11,11 @@
     "review_owner": "GALI_REVIEW_OWNER",
     "workbench_api": "GALI_WORKBENCH_API",
     "work_run_id": "GALI_WORK_RUN_ID",
-    "knowledge_actor": "GALI_KNOWLEDGE_ACTOR"
+    "knowledge_actor": "GALI_KNOWLEDGE_ACTOR",
+    "reviewer_enabled": "GALI_REVIEWER_ENABLED"
   },
   "reserved_env_keys": ["review_owner"],
-  "gate_env_keys": ["workbench_api", "work_run_id", "knowledge_actor"],
+  "gate_env_keys": ["workbench_api", "work_run_id", "knowledge_actor", "reviewer_enabled"],
   "modes": ["investigate", "change", "delivery"],
   "session_entries": {
     "workbench_mode": "gali-workbench-mode/v1"

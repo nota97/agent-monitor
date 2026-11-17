@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { commandConfirmationReason, investigationMutationReason, writeConfirmationReason } from "../extensions/workbench-gate-policy.mjs";
+import { commandConfirmationReason, investigationMutationReason, reviewerDisabledReason, writeConfirmationReason } from "../extensions/workbench-gate-policy.mjs";
 import { formatScoutEvidence } from "../extensions/workbench-scout-format.mjs";
 
 const cwd = "/workspace/project";
@@ -95,4 +96,26 @@ test("缺少 relevance 的证据按直接处理，类比页在建议回读里同
 
 test("没有证据时不输出证据页标题", () => {
 	assert.deepEqual(formatScoutEvidence([], []), []);
+});
+
+test("缺少或非法 relevance 不得被静默标成 direct", () => {
+	const source = fs.readFileSync(new URL("../extensions/workbench-gate.ts", import.meta.url), "utf8");
+	assert.match(source, /item\.relevance\)\)\) report = parsed/);
+	assert.doesNotMatch(source, /relevance: item\.relevance === "analogy" \? "analogy" : "direct"/);
+});
+
+test("Scout 低产出熔断只在没有新页面时递增", () => {
+	const source = fs.readFileSync(new URL("../extensions/workbench-gate.ts", import.meta.url), "utf8");
+	assert.match(source, /if \(freshCount === 0\) scoutLowYieldStreak \+= 1/);
+	assert.doesNotMatch(source, /freshCount === 0 \|\| paths\.length <= 2/);
+});
+
+
+test("关闭 Reviewer 时拦截单次、并行与链式复核，其他调查不受影响", () => {
+	for (const input of [{ agent: "reviewer" }, { tasks: [{ agent: "code-scout" }, { agent: "reviewer" }] }, { chain: [{ agent: "reviewer" }] }]) {
+		assert.match(reviewerDisabledReason("subagent", input, false), /已关闭独立 Reviewer/);
+		assert.equal(reviewerDisabledReason("subagent", input, true), undefined);
+	}
+	assert.equal(reviewerDisabledReason("subagent", { agent: "code-scout" }, false), undefined);
+	assert.equal(reviewerDisabledReason("read", { path: "reviewer.md" }, false), undefined);
 });

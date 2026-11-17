@@ -15,6 +15,11 @@ class AgentStatus(BaseModel):
     uptime_seconds: int | None = None
 
 
+class DeliveryPrepareRequest(BaseModel):
+    run_id: str | None = None
+    check_only: bool = False
+
+
 class SystemStatus(BaseModel):
     cpu_percent: float
     memory_used_gb: float
@@ -99,6 +104,7 @@ class WorkItemCreate(BaseModel):
     redmine_issue_id: int | None = Field(default=None, ge=1)
     mode: Literal["investigate", "change", "delivery"] | None = None
     executor: Literal["pi", "rclaude"] = "pi"
+    reviewer_enabled: bool = True
     title: str | None = Field(default=None, max_length=300)
     description: str = Field(default="", max_length=20000)
     priority: int = Field(default=50, ge=0, le=100)
@@ -135,6 +141,7 @@ class KnowledgeReadRequest(BaseModel):
 
 
 class KnowledgeAdoptRequest(BaseModel):
+    usage: Literal["rule", "clue"] = "rule"
     path: str = Field(min_length=8, max_length=1000)
     reason: str = Field(min_length=2, max_length=2000)
     section: str | None = Field(default=None, min_length=1, max_length=200)
@@ -146,7 +153,7 @@ class KnowledgeScoutEvidence(BaseModel):
     path: str = Field(min_length=8, max_length=1000)
     section: str | None = Field(default=None, max_length=200)
     point: str = Field(min_length=1, max_length=500)
-    relevance: Literal["direct", "analogy"] = "direct"
+    relevance: Literal["direct", "analogy"]
 
 
 class KnowledgeScoutReport(BaseModel):

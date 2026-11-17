@@ -8,10 +8,12 @@ from sqlalchemy.orm import Session
 
 from database.session import get_db
 from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
-from schemas import BlockerResponse, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
+from schemas import BlockerResponse, DeliveryPrepareRequest, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
+from services.delivery_service import prepare_delivery
 from services.knowledge_query_service import read_knowledge, search_knowledge, validate_knowledge_path
 from services.pi_workbench_service import capture_knowledge, refresh_review_report, reload_pi_resources, respond_to_blocker, restart_pi_in_new_session, restart_pi_runtime, retry_failed_item, schedule_codex_escalation, send_work_item_supplement
 from services.redmine_service import RedmineError, fetch_attachment
+from services.timing_service import item_timing
 from services.workbench_service import (
     approve_review,
     add_event,
@@ -102,7 +104,19 @@ def work_item_detail(item_id: str, db: Session = Depends(get_db)) -> dict:
         raise HTTPException(status_code=404, detail="任务不存在")
     data = item_dict(db, item)
     data["events"] = item_events(db, item.id)
+    data["timing"] = item_timing(db, item)
     return data
+
+
+@router.post("/api/workbench/items/{item_id}/delivery/prepare")
+def prepare_item_delivery(item_id: str, payload: DeliveryPrepareRequest, db: Session = Depends(get_db)) -> dict:
+    item, project = _knowledge_item(item_id, db)
+    try:
+        result = prepare_delivery(db, item, project, payload.run_id, check_only=payload.check_only)
+        db.commit()
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/api/workbench/items/{item_id}/knowledge/search")
@@ -135,7 +149,9 @@ def read_item_knowledge(item_id: str, payload: KnowledgeReadRequest, db: Session
         "knowledge_read",
         f"已读取知识页：{result['path']}",
         {"run_id": run_id, "actor": payload.actor, "path": result["path"], "section": payload.section,
-         "read_hash": result["read_hash"], "truncated": result["truncated"]},
+         "read_hash": result["read_hash"], "truncated": result["truncated"],
+         "status": result["status"], "verified_on": result["verified_on"],
+         "applies_to": result["applies_to"], "superseded_by": result["superseded_by"]},
     )
     db.commit()
     return result
@@ -171,6 +187,10 @@ def adopt_item_knowledge(item_id: str, payload: KnowledgeAdoptRequest, db: Sessi
         current = read_knowledge(path, section)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if current["status"] == "retired":
+        raise HTTPException(status_code=400, detail=f"知识页已留档，停止采用；替代来源：{current['superseded_by'] or '无，请核对当前证据'}")
+    if current["status"] == "review" and payload.usage != "clue":
+        raise HTTPException(status_code=400, detail="待复核知识仅能以 usage=clue 记录排查线索，不能作为确定规则")
     if current["read_hash"] != evidence["read_hash"]:
         raise HTTPException(status_code=400, detail="知识页在读取后已变化，请重新 knowledge_read 后再采用")
     add_event(
@@ -180,7 +200,9 @@ def adopt_item_knowledge(item_id: str, payload: KnowledgeAdoptRequest, db: Sessi
         f"已采用知识页：{path}",
         {"run_id": run_id, "path": path, "reason": payload.reason, "section": section,
          "read_hash": evidence["read_hash"], "read_event_id": read_event.id,
-         "read_truncated": evidence.get("truncated", False)},
+         "read_truncated": evidence.get("truncated", False), "usage": payload.usage,
+         "status": current["status"], "verified_on": current["verified_on"],
+         "applies_to": current["applies_to"], "superseded_by": current["superseded_by"]},
     )
     db.commit()
     return {"success": True}
@@ -203,8 +225,11 @@ def report_item_knowledge_scout(item_id: str, payload: KnowledgeScoutReport, db:
             for evidence in payload.evidence:
                 try:
                     evidence_path = validate_knowledge_path(evidence.path)
+                    current = read_knowledge(evidence_path, evidence.section)
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=f"证据页无效：{exc}") from exc
+                if current["status"] == "retired":
+                    raise HTTPException(status_code=400, detail=f"探查证据页已留档，请跟进替代来源：{current['superseded_by'] or '无'}")
                 if evidence_path not in scout_read:
                     raise HTTPException(status_code=400, detail=f"证据页未经探查读取：{evidence_path}")
     add_event(
@@ -234,7 +259,8 @@ def item_knowledge_context(item_id: str, db: Session = Depends(get_db)) -> dict:
         else:
             adopted[path] = {"path": path, "reason": str(data.get("reason") or ""),
                              "section": data.get("section"), "read_hash": data.get("read_hash"),
-                             "read_event_id": data.get("read_event_id")}
+                             "read_event_id": data.get("read_event_id"), "usage": data.get("usage", "rule"),
+                             "status": data.get("status", "legacy")}
     return {"read_paths": read_paths, "adopted": list(adopted.values())}
 
 
