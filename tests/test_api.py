@@ -28,8 +28,8 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20261113-reviewer-option" in page.text
-    assert "workbench.css?v=20261113-report-refresh-footer" in page.text
+    assert "workbench.js?v=20261123-fresh-handoff" in page.text
+    assert "workbench.css?v=20261123-change-rounds" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
     assert 'id="createFromTemplate"' in page.text
@@ -37,8 +37,7 @@ def test_workbench_page_and_snapshot():
     assert 'name="project_type"' in page.text
     assert 'name="module_key"' in page.text
     assert 'name="mode"' in page.text
-    assert 'name="executor"' in page.text
-    assert "rClaude（远端只读排查）" in page.text
+    assert 'name="executor"' not in page.text
     assert "填写 Redmine 编号时作为补充说明" in page.text
     assert "用户补充说明" in script.text
     assert "event.currentTarget.reset" not in script.text
@@ -69,7 +68,6 @@ def test_workbench_page_and_snapshot():
     assert "/api/workbench/projects/template" in script.text
     assert "function updateProjectFormMode()" in script.text
     assert "function updateTaskModeDefault()" in script.text
-    assert "function updateTaskExecutor()" in script.text
     assert "function formatRequestError(detail)" in script.text
     assert 'maxlength="500000"' in script.text
     assert 'draggable="true"' in script.text
@@ -78,8 +76,8 @@ def test_workbench_page_and_snapshot():
     assert "data-column-toggle" in script.text
     assert "function renderDescription(item)" in script.text
     assert "signature === state.boardSignature" in script.text
-    assert script.text.index("${actionHtml(item)}") < script.text.index("Agent 完成报告")
-    assert script.text.index("Agent 完成报告") < script.text.index("任务说明")
+    assert script.text.index("${actionHtml(item)}") < script.text.index("? completionReportHtml(item)")
+    assert script.text.index("? completionReportHtml(item)") < script.text.index("任务说明")
     assert script.text.index("执行记录") < script.text.index("${sessionHtml(item)}")
     assert script.text.index("${sessionHtml(item)}") < script.text.index("${moduleHtml(item)}")
 

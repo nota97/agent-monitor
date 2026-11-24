@@ -19,6 +19,7 @@ from providers.wechaty_provider import push_message
 from services.format_service import divider, format_duration, truncate_text
 from services.security_service import find_forbidden_keyword
 from services.state_service import get_agent_session, get_work_dir, set_agent_session
+from settings import get_settings
 
 _counter = count(1)
 _running_processes: dict[str, subprocess.Popen[str]] = {}
@@ -97,6 +98,12 @@ def _agent_executable(name: str) -> str:
     env_name = f"{name.upper()}_BIN"
     if os.getenv(env_name):
         return os.environ[env_name]
+
+    configured = getattr(get_settings().workbench, f"{name}_bin", None)
+    if configured:
+        configured_path = Path(configured).expanduser()
+        if configured_path.exists():
+            return str(configured_path)
 
     path = os.environ.get("PATH", "")
     search_path = os.pathsep.join([path, *COMMON_BIN_DIRS])

@@ -1,3 +1,4 @@
+import io
 import json
 import tarfile
 from unittest.mock import Mock
@@ -185,17 +186,6 @@ def test_snapshot_loads_card_previews_without_detail_queries(tmp_path):
     assert detail["knowledge_usage"]["queries"][0]["sources"] == ["证据" * 50000]
 
 
-def test_rclaude_work_item_is_limited_to_investigation(tmp_path):
-    db = make_db()
-    project = create_project(db, ProjectCreate(name="Remote Scout", repo_path=str(tmp_path)))
-
-    item = create_work_item(db, WorkItemCreate(project_id=project.id, title="定位远端问题", executor="rclaude"))
-
-    assert item.executor == "rclaude"
-    assert item_dict(db, item)["executor_label"] == "rClaude（远端只读排查）"
-    with __import__("pytest").raises(ValueError, match="只支持探索排查"):
-        create_work_item(db, WorkItemCreate(project_id=project.id, title="不允许变更", mode="change", executor="rclaude"))
-
 
 def test_work_item_mode_controls_work_package_shape(tmp_path):
     db = make_db()
@@ -261,239 +251,75 @@ def test_work_item_keeps_normalized_module_key(tmp_path):
     assert snapshot(db)["items"][0]["module_key"] == "出口复运匹配"
 
 
-def test_workbench_prompt_delegates_shared_workflow_rules_to_pi(tmp_path):
+@pytest.mark.parametrize("mode", ["investigate", "change", "delivery"])
+@pytest.mark.parametrize("external_id", [None, 123])
+def test_workbench_first_prompt_preserves_task_facts_without_common_rules(tmp_path, mode, external_id):
     from services.workbench_service import build_task_prompt
 
-    project = Project(name="Fuyun Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-fuyun", project_id=1, title="调整表单字段")
+    db = make_db()
+    project = Project(id=1, name="模板项目", repo_path=str(tmp_path))
+    item = WorkItem(id="prompt-facts", project_id=1, title="表单克隆与接口修改", mode=mode,
+        external_id=external_id, description="原始需求\n1. 保留字段\n2. 新增入口", prompt="用户补充原文",
+        next_prompt="本轮驳回原文", module_key="出口制单")
+    db.add_all([project, item])
+    db.flush()
+    package = ensure_work_package(db, item, project)
+    prompt = build_task_prompt(item, project, "诊断尚待核对")
 
-    prompt = build_task_prompt(item, project)
+    assert "【原始需求】\n" + item.description in prompt
+    assert "【用户补充】\n用户补充原文" in prompt
+    assert "【本轮复核反馈】\n本轮驳回原文" in prompt
+    assert "【只读协助诊断：待核对线索】\n诊断尚待核对" in prompt
+    assert "模块：出口制单" in prompt
+    assert ("Redmine 工单 #123" in prompt) is bool(external_id)
+    if package:
+        assert f"工作包：{package}" in prompt
+        assert "无（只读探索任务）" not in prompt
+    else:
+        assert "模式：探索排查" in prompt and "无（只读探索任务）" in prompt
+    for rule in ("runtime.method", "failure_evidence", "code_before", "knowledge_search", "prepare_delivery", "执行要求", "菜单与按钮（含权限码）"):
+        assert rule not in prompt
 
-    assert "涉及 Fuyun、凭证与业务验证时" in prompt
-    assert "按 Pi 浮云流程指针读取相关规则，并遵守项目上下文和工具门禁" in prompt
-    assert "payload_path" not in prompt
 
-
-def test_workbench_prompt_executes_clear_minimal_change_without_confirmation(tmp_path):
+def test_workbench_delivery_prompt_requires_initialized_package(tmp_path):
     from services.workbench_service import build_task_prompt
 
-    project = Project(name="Autonomous Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-autonomous", project_id=1, title="修复业务校验")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "根因与最小方案明确后，在当前任务模式与授权范围内直接执行修改" in prompt
-    assert "不要仅为确认方案请求用户" in prompt
-    assert "存在会显著改变实现或影响范围的多种解读" in prompt
+    project = Project(name="未初始化", repo_path=str(tmp_path))
+    item = WorkItem(id="missing-package", project_id=1, title="正式交付", mode="delivery")
+    with pytest.raises(ValueError, match="尚未初始化工作包"):
+        build_task_prompt(item, project)
 
 
-def test_workbench_prompt_requires_endpoint_release_check_and_upfront_isomorph_scan(tmp_path):
+def test_workbench_continuation_only_adds_feedback_and_resolves_stale_assumptions(tmp_path):
     from services.workbench_service import build_task_prompt
 
-    project = Project(name="Release Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-release", project_id=1, title="新增导入接口")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "核对实际调用入口及发布依赖" in prompt
-    assert "保留为待发布候选" in prompt
-
-
-def test_workbench_prompt_spells_out_structured_result_enum_and_failure_shape(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Result Contract Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-result-contract", project_id=1, title="修复结果记录", mode="delivery")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "runtime.method` 只能是 `none`、`api`、`business`、`manual` 之一" in prompt
-    assert "symptom" in prompt and "observed" in prompt and "source" in prompt and "decision" in prompt
-    assert "不要把说明句写进枚举字段" in prompt
-    assert "开发环境平台可直接调用本地后端接口" in prompt
-    assert "新增接口必须有明确的触发入口" in prompt
-    assert "在 JSON/evidence 记录实际调用入口及发布依赖" in prompt
-    assert "平台回读通过不等于业务功能可用" in prompt
-    assert "动手前盘点与改动目标同构或共用的关联对象" in prompt
-    assert "不要等到收尾再补清单" in prompt
-    assert "探索模式的写操作按其升级门禁处理" in prompt
-    assert "按第 6 条" not in prompt and "按第 2 条" not in prompt
+    project = Project(name="续跑", repo_path=str(tmp_path))
+    item = WorkItem(id="continued", project_id=1, title="修复保存", next_prompt="原方案未覆盖真实入口", description="原始长需求")
+    prompt = build_task_prompt(item, project, "新增诊断证据", reuse_context=True)
+    assert "【本轮反馈】\n原方案未覆盖真实入口" in prompt
+    assert "新增诊断证据" in prompt
+    assert "以最新事实与当前规则为准" in prompt
+    assert "中断的操作先核对实际状态" in prompt
+    assert "原始长需求" not in prompt
+    assert "交付字段契约" not in prompt and "runtime.method" not in prompt
 
 
-def test_workbench_prompt_requires_root_cause_first_for_diagnostic_wording(tmp_path):
-    from services.workbench_service import build_task_prompt
+def test_existing_session_receives_prompt_migration_once(tmp_path):
+    from services.pi_workbench_service import _execution_prompt
 
-    project = Project(name="Diag Demo", repo_path=str(tmp_path))
-    item = WorkItem(
-        id="item-diag",
-        project_id=1,
-        title="发送的邮件未带出报关单草单",
-        description="线上使用的是 oss，是否因此导致草单下载的附件异常",
-        mode="delivery",
-    )
-
-    prompt = build_task_prompt(item, project)
-
-    assert "先根因后改动" in prompt
-    assert "根因未证实时不得按猜测改实现" in prompt
-
-
-def test_workbench_prompt_skips_root_cause_guidance_without_diagnostic_wording(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Diag Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-plain", project_id=1, title="出口制单查询条件增加发票号", mode="delivery")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "先根因后改动" not in prompt
-
-
-def test_workbench_prompt_scout_guidance_switches_for_continuation_round(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Rework Demo", repo_path=str(tmp_path))
-    fresh = WorkItem(id="item-fresh", project_id=1, title="修复校验")
-    rework = WorkItem(id="item-rework", project_id=1, title="修复校验", next_prompt="复核意见：漏改泰国编排")
-
-    fresh_prompt = build_task_prompt(fresh, project)
-    rework_prompt = build_task_prompt(rework, project)
-
-    assert "默认由主 Agent 围绕当前对象和行为直接 `knowledge_search` 一次" in fresh_prompt
-    assert "小任务不启动开工探查子代理" in fresh_prompt
-    assert "不要对已答问题重复探查" in rework_prompt
-    assert "开工前把任务翻译成 1-2 个具体问题" not in fresh_prompt + rework_prompt
-    assert "没有具体入口、字段或业务约束增量就停止检索" in fresh_prompt
-    assert "未命中不是自动升级理由" in fresh_prompt
-    assert "超时或失败不重试同一问题" in fresh_prompt + rework_prompt
-    reused_prompt = build_task_prompt(rework, project, reuse_context=True)
-    assert "不重新做开工探查" in reused_prompt
-    assert "回读最相关的 1–2 篇实体页" in reused_prompt
-    assert "failure_evidence" in rework_prompt
-    assert "behavior_revision" in rework_prompt
-    assert "runtime:" in rework_prompt and "business:" in rework_prompt
-
-
-def test_workbench_prompt_keeps_homologous_coverage_in_evidence(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Checklist Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-checklist", project_id=1, title="接口新增字段", mode="delivery")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "不要求同构章节" in prompt
-    assert "对象 → 改/不改 → 理由" in prompt
-    assert "reviewer-fuyun.md" in prompt
-    assert "涉及浮云元数据或编排时" in prompt
-    assert "成对的正确表/错误表" not in prompt
-
-
-def test_workbench_prompt_requires_clone_checklist_for_clone_wording(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Clone Demo", repo_path=str(tmp_path))
-    item = WorkItem(
-        id="item-clone",
-        project_id=1,
-        title="【新加坡】7000出口制单定制",
-        description="参照出口制单页面复制一份并按新加坡要求调整",
-        mode="delivery",
-    )
-
-    prompt = build_task_prompt(item, project)
-
-    assert "清单保存在任务结果或 evidence" in prompt
-    assert "对象 → 搬/改/不搬 → 依据" in prompt
-    assert "菜单入口与按钮全集（含权限码）" in prompt
-
-
-def test_workbench_prompt_skips_clone_checklist_without_clone_wording(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Clone Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-no-clone", project_id=1, title="出口制单查询条件增加发票号", mode="delivery")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "## 克隆对象清单" not in prompt
-
-
-def test_workbench_prompt_skips_root_cause_guidance_for_investigate_mode(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Diag Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-inv", project_id=1, title="排查草单表头总净重异常", mode="investigate")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "先根因后改动" not in prompt
-
-
-def test_workbench_prompt_requires_structured_fuyun_changes(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Fuyun Report", repo_path=str(tmp_path))
-    item = WorkItem(id="item-report", project_id=1, title="调整表单")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "实际平台对象名称、ID、版本及属性只在 platform_changes 维护" in prompt
-    assert "Git代码和 work/ 文件不混入" in prompt
-    assert "报告由 prepare_delivery 生成，不手写正文" in prompt
-    assert "- 无（仅代码改动或只读排查）" not in prompt
-
-
-def test_delivery_prompt_has_one_contract_for_review_and_runtime(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Delivery Contract", repo_path=str(tmp_path))
-    item = WorkItem(id="item-delivery-contract", project_id=1, title="调整表单", mode="delivery")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "一个人类可读的完成报告" in prompt
-    assert "完成报告前只调用一次 reviewer" in prompt
-    assert "仅发生 Fuyun 写入或执行时补审计" in prompt
-    assert "配置回读和离线测试只能保持 `pending`" in prompt
-    assert "pending` 或有依据的 `n/a` 是开发环境业务验证软提醒" in prompt
-    assert "reviewer 不得仅因 `runtime=pending` 驳回任务" in prompt
-    assert "入口、参数解包、查询接口或 SQL、校验谓词、保存回调、新增业务规则" in prompt
-    assert "完成前补齐三件套和 Fuyun 审计" not in prompt
-
-
-def test_workbench_prompt_requires_short_git_read_commands(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Git Locks", repo_path=str(tmp_path))
-    item = WorkItem(id="item-git-locks", project_id=1, title="修复 Git 状态检查")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "Git 只读检查逐条执行" in prompt
-    assert "GIT_OPTIONAL_LOCKS=0" in prompt
-
-
-def test_workbench_prompt_includes_query_driven_knowledge_guidance(tmp_path):
-    from services.workbench_service import build_task_prompt
-
-    project = Project(name="Recall Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-matrix", project_id=1, title="表单字段校验", description="补充接口验证")
-
-    prompt = build_task_prompt(item, project)
-
-    assert "跨层验收矩阵" in prompt
-    assert "[platform]" in prompt
-    assert "knowledge_scout" in prompt
-    assert "knowledge_search" in prompt
-    assert "knowledge_adopt" in prompt
-    assert "探查子代理读过的不算数" in prompt
-    assert "标为 analogy 的页只是其他地区/对象的类比线索" in prompt
-    assert "没有新问题或新证据时停止重复查询" in prompt
-    assert "详细步骤、输入、预期结果及未执行原因写入 runtime.evidence" in prompt
-    assert "步骤、输入和预期结果写入验证记录" not in prompt
-    assert "单一事实源" in prompt
-    assert "[K1]" not in prompt
+    db = make_db()
+    project = Project(id=1, name="旧会话", repo_path=str(tmp_path))
+    item = WorkItem(id="migration", project_id=1, title="继续修复", mode="investigate", session_id="legacy")
+    db.add_all([project, item])
+    db.flush()
+    db.add(ExecutionRun(id="old-prompt", work_item_id=item.id, session_id="legacy", prompt="旧交付字段契约", status="success"))
+    db.commit()
+    first, _ = _execution_prompt(db, item, project, None)
+    assert "本会话工作台规则已更新" in first
+    assert "原始需求、用户反馈、授权边界和真实证据继续保留" in first
+    second, _ = _execution_prompt(db, item, project, None)
+    assert "本会话工作台规则已更新" not in second
+    assert db.query(TaskEvent).filter_by(work_item_id=item.id, kind="prompt_policy").count() == 1
 
 
 def test_knowledge_usage_summary_marks_unclosed_scout_run_and_counts_main_usage():
@@ -563,6 +389,49 @@ def test_fuyun_change_summary_keeps_previous_review_after_rerun(tmp_path):
     db.commit()
 
     assert "demoView" in fuyun_change_summary_for_item(db, item)
+    history = item_dict(db, item)["fuyun_change_rounds"]
+    assert history == [{"round": 1, "changes": [], "summary": "- 视图 `demoView`：新增列"}]
+    db.close()
+
+
+def test_fuyun_changes_group_actual_deltas_by_rejection_round_latest_first(tmp_path):
+    db = make_db()
+    start = datetime(2026, 11, 23, 9)
+    project = Project(id=1, name="rounds", repo_path=str(tmp_path))
+    item = WorkItem(id="rounds", project_id=1, title="表单联动", status="review")
+    runs = [ExecutionRun(id=name, work_item_id=item.id, session_id=name, prompt="修复",
+                         started_at=start + timedelta(hours=hours))
+            for name, hours in [("r1", 0), ("r2", 3), ("r2-recovered", 4), ("r3", 6)]]
+    reviews = [Review(id=name, work_item_id=item.id, run_id=run_id, status=status, summary="",
+                      created_at=start + timedelta(hours=created), decided_at=start + timedelta(hours=decided))
+               for name, run_id, status, created, decided in [
+                   ("first", "r1", "rejected", 1, 2), ("second", "r2-recovered", "rejected", 4.5, 5),
+                   ("third", "r3", "pending", 7, 8)]]
+    db.add_all([project, item, *runs, *reviews])
+    from services.task_result_service import TaskResult
+    initial = {"target": "form:1", "name": "来源表单", "change": "补齐联动配置", "code": "sourceForm",
+               "code_after": "first", "status": "applied", "version_before": "1", "version_after": "2",
+               "evidence": "evidence/first.json"}
+    inherited = {**initial, "target": "view:2", "name": "关联列表"}
+    repaired = {**initial, "change": "等待异步加载后回填", "code_before": "first", "code_after": "fixed",
+                "version_before": "2", "version_after": "3", "evidence": "evidence/second.json"}
+    rolled_back = {**repaired, "status": "reverted", "change": "回滚来源表单"}
+    for run_id, changes in [("r1", [initial, inherited]), ("r2", [repaired, inherited]),
+                            ("r2-recovered", [repaired, inherited]), ("r3", [rolled_back, inherited]),
+                            ("r3", [rolled_back, inherited])]:
+        result = TaskResult(work_item_id=item.id, requirements=[], platform_changes=changes).model_dump()
+        db.add(TaskEvent(work_item_id=item.id, kind="task_result", message="结果", created_at=start + timedelta(days=1),
+                         payload=json.dumps({**result, "run_id": run_id})))
+        db.flush()
+    # 结果事件均晚于驳回时间，仍须按来源运行归属，不误标为同一轮。
+    db.commit()
+    groups = item_dict(db, item)["fuyun_change_rounds"]
+    assert [group["round"] for group in groups] == [3, 2, 1]
+    assert [len(group["changes"]) for group in groups] == [1, 1, 2]
+    assert groups[0]["changes"][0]["status"] == "已回滚"
+    assert groups[1]["changes"][0]["code_after"] == "fixed"
+    assert groups[2]["changes"][0]["code_after"] == "first"
+    assert groups[2]["changes"][1]["target"] == "view:2"
     db.close()
 
 
@@ -790,7 +659,7 @@ def test_workbench_prompt_keeps_pi_reviewer_after_codex_escalation(tmp_path):
 
     prompt = build_task_prompt(item, project, "涉及 src/api.py")
 
-    assert "只读协助诊断结论" in prompt
+    assert "【只读协助诊断：待核对线索】" in prompt
 
 
 def test_completed_items_sort_by_completion_time_not_priority(tmp_path):
@@ -888,12 +757,13 @@ def test_redmine_work_item_keeps_user_supplement_in_prompt(tmp_path, monkeypatch
         db,
         WorkItemCreate(project_id=project.id, redmine_issue_id=123, description="注意进出口按钮名称不同"),
     )
+    ensure_work_package(db, item, project)
     prompt = build_task_prompt(item, project)
 
     assert item.description == "工单原始描述"
     assert item.prompt == "注意进出口按钮名称不同"
-    assert "Redmine 工单描述：\n工单原始描述" in prompt
-    assert "用户补充说明：\n注意进出口按钮名称不同" in prompt
+    assert "【原始需求】\n工单原始描述" in prompt
+    assert "【用户补充】\n注意进出口按钮名称不同" in prompt
     assert item_dict(db, item, project)["supplemental_description"] == "注意进出口按钮名称不同"
 
 
@@ -1137,7 +1007,8 @@ def test_reload_pi_resources_uses_live_runtime(tmp_path, monkeypatch):
     assert event.kind == "pi_reloaded"
 
 
-def test_restart_pi_runtime_reuses_session(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_diagnosis", [False, True])
+def test_restart_pi_runtime_reuses_session(tmp_path, monkeypatch, with_diagnosis):
     item_id = "item-restart"
     factory = make_session_factory()
     db = factory()
@@ -1147,6 +1018,8 @@ def test_restart_pi_runtime_reuses_session(tmp_path, monkeypatch):
     item = WorkItem(id=item_id, project_id=project.id, title="安全重启", status="running", session_id="same-session")
     old_run = ExecutionRun(id="run-old", work_item_id=item_id, session_id="same-session", prompt="do it")
     db.add_all([item, old_run])
+    if with_diagnosis:
+        add_event(db, item_id, "codex_escalation_ready", "诊断完成", {"summary": "重启后核对旧响应"})
     db.commit()
     db.close()
 
@@ -1196,8 +1069,11 @@ def test_restart_pi_runtime_reuses_session(tmp_path, monkeypatch):
     assert new_run.session_id == "same-session"
     assert current_runtime.started is True
     assert "安全重启" in current_runtime.prompt
-    assert "沿用本会话" in current_runtime.prompt
+    assert "继续当前任务" in current_runtime.prompt
     assert "执行要求：" not in current_runtime.prompt
+    assert (current_runtime.pending_diagnosis_event_id is not None) == with_diagnosis
+    assert ("重启后核对旧响应" in current_runtime.prompt) == with_diagnosis
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_delivered").count() == 0
 
 
 def test_gateway_failure_enters_review_with_reason(tmp_path, monkeypatch):
@@ -1332,7 +1208,7 @@ def test_restart_pi_in_new_session_queues_fresh_context(tmp_path, monkeypatch):
     factory = make_session_factory()
     db = factory()
     project = Project(name="Fresh Session Demo", repo_path=str(tmp_path))
-    item = WorkItem(id="item-fresh-session", project_id=1, title="新会话", status="review", session_id="old-session")
+    item = WorkItem(id="item-fresh-session", project_id=1, title="新会话", status="review", session_id="old-session", next_prompt="保留此前的字段选择要求")
     run = ExecutionRun(id="run-fresh-session", work_item_id=item.id, session_id=item.session_id, prompt="do it")
     review = Review(id="review-fresh-session", work_item_id=item.id, run_id=run.id, status="pending", summary="连接失败")
     db.add_all([project, item, run, review])
@@ -1351,6 +1227,8 @@ def test_restart_pi_in_new_session_queues_fresh_context(tmp_path, monkeypatch):
     assert recovered.session_id != "old-session"
     assert updated_review.status == "superseded"
     assert "全新 session" in recovered.next_prompt
+    assert "保留此前的字段选择要求" in recovered.next_prompt
+    assert "网关连接失败或上下文污染" not in recovered.next_prompt
 
 
 def test_work_item_starts_pi_without_codex_before_escalation(tmp_path, monkeypatch):
@@ -1387,8 +1265,8 @@ def test_work_item_starts_pi_without_codex_before_escalation(tmp_path, monkeypat
 
     db = factory()
     assert Runtime.instances and "Codex 协助诊断结论" not in Runtime.instances[0].prompt
-    assert "跨层验收矩阵" in Runtime.instances[0].prompt
-    assert "knowledge_search" in Runtime.instances[0].prompt
+    assert "【任务上下文】" in Runtime.instances[0].prompt
+    assert "knowledge_adopt" not in Runtime.instances[0].prompt
     assert db.query(TaskEvent).filter_by(work_item_id="item-scout", kind="acceptance_matrix_ready").count() == 1
     assert db.query(TaskEvent).filter_by(work_item_id="item-scout", kind="knowledge_recall").count() == 0
 
@@ -1427,19 +1305,52 @@ def test_review_continuation_prompt_reuses_only_current_session(tmp_path, monkey
     assert "补齐平台触发入口" in runtime.prompt
     assert "只读诊断：复用参数视图" in runtime.prompt
     if previous_session == "same-session":
-        assert "沿用本会话" in runtime.prompt
+        assert "新会话交接" not in runtime.prompt
+        assert "继续当前任务" in runtime.prompt
         assert "原始需求全文" not in runtime.prompt
         assert "跨层验收矩阵（启动前已生成" not in runtime.prompt
         assert "执行要求：" not in runtime.prompt
-        assert "禁止提交、推送" in runtime.prompt
+        assert "本会话工作台规则已更新" in runtime.prompt
     else:
         assert "原始需求全文" in runtime.prompt
-        assert "执行要求：" in runtime.prompt
+        assert "【原始需求】" in runtime.prompt
+        assert ("新会话交接" in runtime.prompt) is (previous_session == "old-session")
     db = factory()
     run = db.get(ExecutionRun, runtime.run_id)
     assert run.prompt == runtime.prompt
     assert db.get(WorkItem, "item-continuation").session_id == "same-session"
     db.close()
+
+
+def test_fresh_session_handoff_is_bounded_without_truncating_original_requirements(tmp_path):
+    from services.pi_workbench_service import _execution_prompt, _fresh_session_handoff
+    from services.task_result_service import TaskResult
+
+    db = make_db()
+    project = create_project(db, ProjectCreate(name="Bounded Handoff", repo_path=str(tmp_path)))
+    original = "原始需求不能截断" * 1000
+    item = WorkItem(id="bounded-handoff", project_id=project.id, title="继承经验", description=original, session_id="fresh", next_prompt="最新反馈不能丢失")
+    db.add_all([item, ExecutionRun(id="old-run", work_item_id=item.id, session_id="old", prompt="old dialogue", status="interrupted", error="连接中断，写入结果尚未确认")])
+    result = TaskResult(
+        work_item_id=item.id,
+        requirements=[{"id": "R1", "requirement": original}],
+        failure_evidence=[{"symptom": f"第{i}次失败", "observed": "实测现象" * 500, "source": f"evidence/failure-{i}.json", "hypothesis": "未证实猜测" * 500, "decision": "不重复此前失败方案" * 500} for i in range(20)],
+        report={"change": "已做改动" * 1000, "verification": "局部验证" * 1000, "todo": "待完成" * 1000},
+    ).model_dump()
+    add_event(db, item.id, "task_result", "已有记录", {**result, "run_id": "old-run"})
+    db.commit()
+
+    handoff = _fresh_session_handoff(db, item, project)
+    prompt, _ = _execution_prompt(db, item, project, None)
+
+    assert len(handoff) <= 4800
+    assert original in prompt
+    assert "最新反馈不能丢失" in prompt
+    assert "failure-19.json" in handoff
+    assert "failure-0.json" not in handoff
+    assert "连接中断，写入结果尚未确认" in handoff
+    assert "/api/workbench/items/bounded-handoff/review/context" in handoff
+    assert "不代表本轮已完成或验证通过" in handoff
 
 
 def test_requeued_review_does_not_reuse_static_knowledge_recall(tmp_path, monkeypatch):
@@ -1471,41 +1382,6 @@ def test_requeued_review_does_not_reuse_static_knowledge_recall(tmp_path, monkey
     db = factory()
     assert db.query(TaskEvent).filter_by(work_item_id="item-recall-reuse", kind="knowledge_recall").count() == 0
 
-
-def test_work_item_starts_rclaude_for_investigation(tmp_path, monkeypatch):
-    from services import pi_workbench_service
-
-    factory = make_session_factory()
-    db = factory()
-    project = Project(name="Remote Scout", repo_path=str(tmp_path))
-    db.add(project)
-    db.commit()
-    item = WorkItem(id="item-rclaude", project_id=project.id, title="定位接口", status="queued", mode="investigate", executor="rclaude")
-    db.add(item)
-    db.commit()
-    db.close()
-
-    class Runtime:
-        instances = []
-
-        def __init__(self, item_id, run_id, project, session_id, prompt):
-            self.item_id = item_id
-            self.prompt = prompt
-            self.instances.append(self)
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    monkeypatch.setattr(pi_workbench_service, "RClaudeRuntime", Runtime)
-    try:
-        pi_workbench_service.start_work_item("item-rclaude")
-    finally:
-        pi_workbench_service._remove_runtime("item-rclaude")
-
-    assert Runtime.instances
-    assert "rclaude 执行远端探索排查" in Runtime.instances[0].prompt
-    assert "不修改项目文件" in Runtime.instances[0].prompt
 
 
 def test_investigation_completion_skips_manual_review(tmp_path, monkeypatch):
@@ -1543,39 +1419,6 @@ def test_investigation_completion_skips_manual_review(tmp_path, monkeypatch):
     assert factory().query(Review).filter_by(work_item_id=item_id).count() == 0
     assert factory().query(TaskEvent).filter_by(work_item_id=item_id, kind="acceptance_matrix_backfilled").count() == 1
 
-
-def test_rclaude_investigation_completion_directly_archives(tmp_path, monkeypatch):
-    from services import pi_workbench_service
-
-    factory = make_session_factory()
-    db = factory()
-    project = Project(name="Remote Complete", repo_path=str(tmp_path))
-    db.add(project)
-    db.commit()
-    item = WorkItem(id="item-rclaude-complete", project_id=project.id, title="定位接口", status="running", mode="investigate", executor="rclaude")
-    run = ExecutionRun(id="run-rclaude-complete", work_item_id=item.id, session_id="remote-run", prompt="inspect")
-    db.add_all([item, run])
-    db.commit()
-    item_id = item.id
-    run_id = run.id
-    session_id = run.session_id
-    db.close()
-
-    runtime = pi_workbench_service.RClaudeRuntime(item_id, run_id, project, session_id, "inspect")
-    runtime.final_text = "已定位到远端接口链路"
-    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
-    with pi_workbench_service._runtime_lock:
-        pi_workbench_service._runtimes[item_id] = runtime
-    try:
-        runtime._complete()
-    finally:
-        pi_workbench_service._remove_runtime(item_id)
-
-    refreshed = factory().get(WorkItem, item_id)
-    assert refreshed.status == "done"
-    assert refreshed.result_summary == "已定位到远端接口链路"
-    assert factory().query(Review).filter_by(work_item_id=item_id).count() == 0
 
 
 def test_investigation_upgrade_creates_change_package_and_baseline(tmp_path, monkeypatch):
@@ -1666,16 +1509,14 @@ def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch, se
     db.commit()
     item_id = item.id
     db.close()
-    sent = []
-
-    class Runtime:
-        def send(self, payload):
-            if send_fails:
-                raise RuntimeError("会话离线")
-            sent.append(payload)
+    runtime = pi_workbench_service.PiRuntime(item_id, "diagnosis-run", project, item.session_id, "原任务")
+    runtime.process = Mock()
+    runtime.process.poll.return_value = 1 if send_fails else None
+    runtime.process.stdin = io.StringIO()
 
     monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    monkeypatch.setattr(pi_workbench_service, "_runtimes", {item_id: Runtime()})
+    monkeypatch.setattr(pi_workbench_service, "_runtimes", {item_id: runtime})
+    monkeypatch.setattr(pi_workbench_service.threading, "Timer", Mock())
     monkeypatch.setattr(
         pi_workbench_service,
         "run_codex_escalation_diagnosis",
@@ -1687,10 +1528,18 @@ def test_parallel_diagnosis_is_delivered_to_running_pi(tmp_path, monkeypatch, se
     db = factory()
     recovered = db.get(WorkItem, item_id)
     assert recovered.status == "running"
+    sent = [json.loads(line) for line in runtime.process.stdin.getvalue().splitlines()]
     if not send_fails:
         assert "建议先复现接口返回值" in sent[0]["message"]
+        assert sent[0]["streamingBehavior"] == "steer"
     assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_ready").count() == 1
-    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_delivered").count() == (0 if send_fails else 1)
+    assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_delivered").count() == 0
+    if not send_fails:
+        runtime._handle_event({"type": "response", "id": sent[0]["id"], "success": True, "data": {"disposition": "queued"}})
+        assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_accepted").count() == 1
+        assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_delivered").count() == 0
+        runtime._handle_event({"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": sent[0]["message"]}]}})
+        assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="codex_escalation_delivered").count() == 1
     project = db.get(Project, recovered.project_id)
     prompt, pending = pi_workbench_service._execution_prompt(db, recovered, project, None)
     assert ("建议先复现接口返回值" in prompt) == send_fails
@@ -1716,12 +1565,17 @@ def test_queued_diagnosis_marked_only_after_runtime_start(tmp_path, monkeypatch,
     add_event(db, item.id, "codex_escalation_ready", "诊断完成", {"summary": "参数视图结论"})
     db.commit()
     monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
-    sent = []
+    started = []
+    monkeypatch.setattr(pi_workbench_service.threading, "Timer", Mock())
 
     def start(runtime):
         if start_fails:
             raise RuntimeError("启动失败")
-        sent.append(runtime.prompt)
+        runtime.process = Mock()
+        runtime.process.poll.return_value = None
+        runtime.process.stdin = io.StringIO()
+        runtime.send({"id": "task-prompt", "type": "prompt", "message": runtime.prompt})
+        started.append(runtime)
 
     monkeypatch.setattr(pi_workbench_service.PiRuntime, "start", start)
     try:
@@ -1729,9 +1583,14 @@ def test_queued_diagnosis_marked_only_after_runtime_start(tmp_path, monkeypatch,
     finally:
         pi_workbench_service._remove_runtime(item.id)
     db.expire_all()
-    assert (pending_review_diagnosis(db, item) is not None) == start_fails
+    assert pending_review_diagnosis(db, item) is not None
     if not start_fails:
-        assert sent[0].count("参数视图结论") == 1
+        runtime = started[0]
+        assert runtime.prompt.count("参数视图结论") == 1
+        runtime._handle_event({"type": "response", "id": "task-prompt", "success": True, "data": {"disposition": "started"}})
+        assert pending_review_diagnosis(db, item) is not None
+        runtime._handle_event({"type": "message_start", "message": {"role": "user", "content": runtime.prompt}})
+        assert pending_review_diagnosis(db, item) is None
         item.status = "review"
         latest_run = db.query(ExecutionRun).filter(ExecutionRun.id != "prior-diagnosis-run").one()
         db.add(Review(id="queued-diagnosis-review", work_item_id=item.id, run_id=latest_run.id, status="pending"))
@@ -1739,6 +1598,7 @@ def test_queued_diagnosis_marked_only_after_runtime_start(tmp_path, monkeypatch,
         reject_review(db, item, ReviewReject(feedback="再次修复"))
         prompt, pending = pi_workbench_service._execution_prompt(db, item, project, None)
         assert "再次修复" in prompt
+        assert item.session_id == runtime.session_id
         assert "参数视图结论" not in prompt
         assert pending is None
 

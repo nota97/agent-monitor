@@ -37,16 +37,23 @@ def test_direct_compile_requires_current_sources_and_invalidates_build_changes(t
     assert run_javac(repo, profile, ['a.Test'], ['anything.java'], tmp_path / 'out')['status'] == 'environment_unavailable'
 
 
-def test_verification_event_keeps_scope_without_copying_responses():
+def test_verification_event_keeps_scope_without_copying_responses(tmp_path):
     from unittest.mock import Mock
     from models.workbench import Project
     from services.pi_workbench_service import PiRuntime
-    runtime = PiRuntime('item', 'run', Project(id=1, name='test', repo_path='/tmp'), 'session', 'verify')
+    from services.task_result_service import RESULT_FILE
+    (tmp_path / RESULT_FILE).write_text(json.dumps({'behavior_revision': 2}))
+    runtime = PiRuntime('item', 'run', Project(id=1, name='test', repo_path='/tmp'), 'session', 'verify', 'delivery', str(tmp_path))
     runtime._event = Mock()
     runtime._handle_event({'type': 'tool_execution_start', 'toolName': 'fuyun_verify', 'toolCallId': 'call', 'args': {}})
     runtime._handle_event({'type': 'tool_execution_end', 'toolCallId': 'call', 'result': {'details': {'fuyun_verification': {
         'kind': 'backend', 'status': 'passed', 'runtime': 'pending', 'summary_path': '/tmp/evidence/verification.json', 'raw': 'private-response',
+        'checks': [{'check_id': 'case', 'name': '列表基础查询', 'status': 'failed', 'scope': 'runtime',
+                    'phase': 'basic', 'view_code': 'orders', 'http_status': 500, 'raw': 'private-check-response'}],
     }}}})
     kind, _, data = runtime._event.call_args.args
     assert kind == 'fuyun_verification' and data['runtime'] == 'pending'
+    assert data['behavior_revision'] == 2
     assert 'private-response' not in json.dumps(data)
+    assert data['checks'][0]['view_code'] == 'orders' and data['checks'][0]['http_status'] == 500
+    assert 'private-check-response' not in json.dumps(data)

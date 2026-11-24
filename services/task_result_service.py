@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from contracts import CONTRACT
-from models.workbench import Review, TaskEvent, WorkItem
+from models.workbench import ExecutionRun, Review, TaskEvent, WorkItem
+from services.fuyun_verification_service import sample_unavailable_dispositions, verification_corrections, verification_issues
 
 RESULT_FILE = CONTRACT["work_package"]["result_file"]
 
@@ -60,12 +61,18 @@ class AcceptanceResult(BaseModel):
     evidence: str = ""
 
 
+class Deliverable(BaseModel):
+    title: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+
+
 class ReportSummary(BaseModel):
     change: str = ""
     verification: str = ""
     todo: str = ""
     standards: str = ""
     spec: str = ""
+    deliverables: list[Deliverable] = Field(default_factory=list, max_length=30)
 
 
 class TaskResult(BaseModel):
@@ -78,6 +85,75 @@ class TaskResult(BaseModel):
     failure_evidence: list[FailureEvidence] = Field(default_factory=list, max_length=50)
     acceptance: list[AcceptanceResult] = Field(default_factory=list, max_length=6)
     report: ReportSummary = Field(default_factory=ReportSummary)
+    verification_records: list[dict] = Field(default_factory=list)
+    reviewer: dict = Field(default_factory=dict)
+
+
+def _merge_result_updates(result: dict, updates: dict) -> dict:
+    """按身份合并本轮结论；需求原文和自动取证字段不由 Agent 重写。"""
+    allowed = {"behavior_revision", "requirements", "platform_changes", "runtime", "failure_evidence", "acceptance", "report"}
+    if unknown := updates.keys() - allowed:
+        raise ValueError("不支持更新字段：" + ", ".join(sorted(unknown)))
+    result = dict(result)
+    keyed = {"requirements": ("id", RequirementResult), "acceptance": ("id", AcceptanceResult),
+             "platform_changes": ("target", PlatformChange)}
+    objects = {"runtime": RuntimeResult, "report": ReportSummary}
+    for field, value in updates.items():
+        if field in keyed:
+            key, model = keyed[field]
+            rows = {row[key]: dict(row) for row in result.get(field, [])}
+            seen = set()
+            if not isinstance(value, list):
+                raise ValueError(f"{field} 必须是数组")
+            for row in value:
+                if not isinstance(row, dict) or not isinstance(row.get(key), str) or not row[key]:
+                    raise ValueError(f"{field} 每项必须带 {key}")
+                identity = row[key]
+                fields = model.model_fields.keys() - ({"requirement"} if field == "requirements" else set())
+                if row.keys() - fields or identity in seen or (field == "requirements" and identity not in rows):
+                    raise ValueError(f"{field}.{identity} 包含未知字段、重复条目或非预置需求")
+                seen.add(identity)
+                rows[identity] = {**rows.get(identity, {}), **row}
+            result[field] = list(rows.values())
+        elif field in objects:
+            if not isinstance(value, dict) or value.keys() - objects[field].model_fields.keys():
+                raise ValueError(f"{field} 必须是受支持字段组成的对象")
+            result[field] = {**result.get(field, {}), **value}
+        else:
+            result[field] = value
+    if "runtime" in updates and not any(row.get("id") == "runtime" for row in updates.get("acceptance", [])):
+        rows = {row["id"]: row for row in result.get("acceptance", [])}
+        rows["runtime"] = {"id": "runtime", "status": result["runtime"].get("status", "pending"),
+                           "evidence": result["runtime"].get("evidence", "")}
+        result["acceptance"] = list(rows.values())
+    return result
+
+
+def _fill_recorded_evidence(db: Session, item: WorkItem, result: dict, run_id: str | None) -> None:
+    from services.workbench_service import latest_reviewer_snapshot
+
+    if run_id is None:
+        run = db.query(ExecutionRun).filter_by(work_item_id=item.id).order_by(ExecutionRun.started_at.desc()).first()
+        run_id = run.id if run else None
+    records = []
+    corrections = verification_corrections(db, item.id, run_id, Path(item.work_package_path) if item.work_package_path else None)
+    dispositions = sample_unavailable_dispositions(db, item.id, run_id, Path(item.work_package_path) if item.work_package_path else None)
+    for event in db.query(TaskEvent).filter_by(work_item_id=item.id, kind="fuyun_verification").order_by(TaskEvent.id):
+        payload = json.loads(event.payload or "{}")
+        if not run_id or payload.get("run_id") != run_id or payload.get("behavior_revision", 1) != result["behavior_revision"]:
+            continue
+        records.append({"event_id": event.id, **{key: payload[key] for key in (
+            "run_id", "behavior_revision", "kind", "status", "runtime", "target", "scope", "summary_path", "checks",
+        ) if key in payload}})
+        records[-1]["checks"] = [{**check, **({"superseded_by": corrections[(event.id, check["check_id"])]}
+                                             if (event.id, check.get("check_id")) in corrections else {})}
+                                 for check in payload.get("checks", [])]
+        for check in records[-1]["checks"]:
+            decision = dispositions.get((event.id, check.get("check_id")))
+            if decision and decision["behavior_revision"] == result["behavior_revision"]:
+                check["disposition"] = decision
+    result["verification_records"] = records
+    result["reviewer"] = latest_reviewer_snapshot(db, item.id, run_id, result["behavior_revision"])
 
 
 _RUNTIME_METHODS = {"none", "api", "business", "manual"}
@@ -172,6 +248,16 @@ def _normalize_result_payload(payload: object, package: Path | None = None) -> t
     if note:
         notes.append(note)
     result["runtime"] = runtime
+
+    acceptance = result.get("acceptance", [])
+    for row in acceptance if isinstance(acceptance, list) else []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("id") == "runtime":
+            row.update(status=runtime.get("status", "pending"), evidence=runtime.get("evidence", ""))
+        elif row.get("status") == "passed" and not str(row.get("evidence") or "").strip():
+            row["status"] = "pending"
+            notes.append(f"acceptance.{row.get('id')} 无通过证据，已保留为 pending")
 
     evidence = result.get("failure_evidence", [])
     if not isinstance(evidence, list):
@@ -292,15 +378,17 @@ def result_issues(result: dict) -> list[str]:
     if len({r["id"] for r in acceptance}) != len(acceptance):
         issues.append("acceptance 包含重复层")
     for row in acceptance:
-        if row["status"] in {"passed", "n/a"} and not row["evidence"].strip():
-            issues.append(f"acceptance.{row['id']} 缺少验证证据或不适用依据")
         if row["status"] == "failed":
             issues.append(f"acceptance.{row['id']} 验证失败")
-        if row["id"] == "runtime" and row["status"] != result["runtime"]["status"]:
-            issues.append("acceptance.runtime.status 与 runtime.status 不一致")
     for row in result["requirements"]:
-        if row["status"] == "pending" or (row["status"] == "covered" and not all(row[k].strip() for k in ("entry", "target", "change"))):
-            issues.append(f"{row['id']} 缺少需求入口、实际对象或改动结论")
+        if row["status"] == "pending":
+            message = f"{row['id']} 缺少需求入口、实际对象或改动结论"
+            if row["id"].startswith("review-"):
+                message += (f"；这是人工驳回新增的需求条目（{row['requirement']}），不是 Reviewer 记录。"
+                            f"请通过 prepare_delivery(updates=...) 的 requirements 按 id={row['id']} "
+                            "补齐 entry、target、change 和 status；原文 requirement 不改。"
+                            "可先保存需求映射再运行 Reviewer，业务未实跑时 verification 保持 pending")
+            issues.append(message)
         if row["status"] == "n/a" and not row["change"].strip():
             issues.append(f"{row['id']} 未说明不适用依据")
         if row["verification"] == "passed" and not row["evidence"].strip():
@@ -310,14 +398,10 @@ def result_issues(result: dict) -> list[str]:
     runtime = result["runtime"]
     if runtime["status"] == "passed" and (runtime["method"] == "none" or not runtime["evidence"].strip()):
         issues.append("业务验证通过但缺少实际验证方式或证据")
-    if runtime["status"] == "passed" and not re.search(r"(?im)^\s*(?:runtime|business)\s*:", runtime["evidence"]):
-        issues.append("业务验证通过但证据未标明 runtime: 或 business: 真实运行范围")
     if runtime["status"] == "n/a" and not runtime["evidence"].strip():
         issues.append("业务验证不适用但缺少依据")
     if runtime["status"] == "failed":
         issues.append("开发环境业务验证失败")
-    if result.get("behavior_revision", 1) > 1 and not result.get("failure_evidence"):
-        issues.append("行为版本已变化但缺少重复失败取证记录")
     return issues
 
 
@@ -325,19 +409,26 @@ def runtime_soft_warnings(result: dict) -> list[str]:
     """开发环境业务验证的提示，不参与任务阻断。"""
     runtime = result.get("runtime") or {}
     status = runtime.get("status", "pending")
+    warnings = []
     if status == "pending":
-        return ["开发环境业务验证待执行；该状态不阻塞复核或任务完成"]
+        warnings.append("开发环境业务验证待执行；该状态不阻塞复核或任务完成")
     if status == "n/a":
-        return ["开发环境业务验证标记为不适用；该状态不阻塞复核或任务完成"]
-    return []
+        warnings.append("开发环境业务验证标记为不适用；该状态不阻塞复核或任务完成")
+    for row in result.get("requirements", []):
+        if row["status"] == "covered" and not all(row[k].strip() for k in ("entry", "target", "change")):
+            warnings.append(f"{row['id']} 已记录覆盖，入口、对象或改动说明尚未补齐；不阻塞收尾")
+    return warnings
 
 
-def load_task_result(db: Session, item: WorkItem, package: Path) -> tuple[dict, list[str]]:
+def load_task_result(db: Session, item: WorkItem, package: Path, *, updates: dict | None = None, run_id: str | None = None) -> tuple[dict, list[str]]:
     """共享交付预检与收尾校验；仅读取，不回写工作包或事件。"""
     path = package / RESULT_FILE
     if not path.resolve().is_relative_to(package.resolve()) or path.stat().st_size > 256_000:
         raise ValueError("结果文件越界或超过 256 KB")
-    normalized, notes = _normalize_result_payload(json.loads(path.read_text(encoding="utf-8")), package)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if updates:
+        payload = _merge_result_updates(payload, updates)
+    normalized, notes = _normalize_result_payload(payload, package)
     result = TaskResult.model_validate(normalized).model_dump()
     if result["work_item_id"] != item.id:
         raise ValueError("结果文件不属于当前任务")
@@ -352,7 +443,32 @@ def load_task_result(db: Session, item: WorkItem, package: Path) -> tuple[dict, 
             evidence = (package / evidence_path).resolve()
             if not evidence.is_relative_to(package.resolve()) or not evidence.is_relative_to((package / CONTRACT["work_package"]["evidence_dir"]).resolve()) or not evidence.is_file():
                 raise ValueError(f"平台对象 {change['target']} 缺少本工作包内的审计证据文件：{evidence_path}")
+    for artifact in result["report"]["deliverables"]:
+        path = package / artifact["path"]
+        if Path(artifact["path"]).is_absolute() or not path.resolve().is_relative_to(package.resolve()) or not path.is_file():
+            raise ValueError(f"成果文件不存在或越出工作包：{artifact['path']}")
+    _fill_recorded_evidence(db, item, result, run_id)
+    if len((json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")) > 256_000:
+        raise ValueError("合并后的任务结果超过 256 KB，请改用证据文件引用")
     return result, notes
+
+
+def report_deliverables(result: dict | None, package: Path | None) -> list[dict]:
+    if not result or package is None:
+        return []
+    artifacts = list((result.get("report") or {}).get("deliverables", []))
+    # 历史任务未单列成果，沿用需求证据中已引用的说明文档，不扫描整个工作包。
+    if not artifacts:
+        for row in result.get("requirements", []):
+            for path in re.findall(r"evidence/[^\s;；、，。()\[\]<>]+\.md", row.get("evidence", "")):
+                artifacts.append({"title": Path(path).stem, "path": path})
+    found = {}
+    for artifact in artifacts:
+        relative = Path(artifact["path"])
+        path = package / relative
+        if not relative.is_absolute() and path.is_file() and path.resolve().is_relative_to(package.resolve()):
+            found.setdefault(relative.as_posix(), {"title": artifact["title"], "path": relative.as_posix()})
+    return list(found.values())
 
 
 def record_task_result(db: Session, item: WorkItem, package: Path | None, run_id: str) -> bool:
@@ -362,12 +478,13 @@ def record_task_result(db: Session, item: WorkItem, package: Path | None, run_id
     if not path.exists() and latest_task_result(db, item.id) is None:
         return False  # 兼容尚未采用结构化结果的历史任务。
     try:
-        result, normalization_issues = load_task_result(db, item, package)
+        result, normalization_issues = load_task_result(db, item, package, run_id=run_id)
         previous = latest_task_result(db, item.id) or {}
         changes = {change["target"]: change for change in previous.get("platform_changes", [])}
         changes.update({change["target"]: change for change in result["platform_changes"]})
         result["platform_changes"] = list(changes.values())
-        issues = result_issues(result)
+        fuyun_issues = verification_issues(db, item.id, run_id, result, package)
+        issues = [*result_issues(result), *fuyun_issues]
         soft_warnings = runtime_soft_warnings(result)
         if issues and result["runtime"]["status"] == "passed":
             result["runtime"]["status"] = "pending"
@@ -378,6 +495,7 @@ def record_task_result(db: Session, item: WorkItem, package: Path | None, run_id
             **result,
             "run_id": run_id,
             "issues": issues,
+            "fuyun_verification_issues": fuyun_issues,
             "soft_warnings": soft_warnings,
             "normalization_notes": normalization_issues,
         }
@@ -393,7 +511,7 @@ def record_task_result(db: Session, item: WorkItem, package: Path | None, run_id
                 item.id,
                 "task_result_warning",
                 "需求覆盖或验证证据不完整：" + "；".join(issues),
-                {"run_id": run_id, "issues": issues, "soft_warnings": soft_warnings},
+                {"run_id": run_id, "issues": issues, "fuyun_verification_issues": fuyun_issues, "soft_warnings": soft_warnings},
             )
     except (OSError, ValueError, ValidationError) as exc:
         _event(

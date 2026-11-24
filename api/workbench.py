@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
@@ -10,6 +11,7 @@ from database.session import get_db
 from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
 from schemas import BlockerResponse, DeliveryPrepareRequest, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
 from services.delivery_service import prepare_delivery
+from services.task_result_service import RESULT_FILE, latest_task_result, load_task_result
 from services.knowledge_query_service import read_knowledge, search_knowledge, validate_knowledge_path
 from services.pi_workbench_service import capture_knowledge, refresh_review_report, reload_pi_resources, respond_to_blocker, restart_pi_in_new_session, restart_pi_runtime, retry_failed_item, schedule_codex_escalation, send_work_item_supplement
 from services.redmine_service import RedmineError, fetch_attachment
@@ -28,6 +30,7 @@ from services.workbench_service import (
     retry_redmine_sync,
     snapshot,
     update_module_key,
+    work_package_path,
 )
 from settings import BASE_DIR
 
@@ -108,11 +111,82 @@ def work_item_detail(item_id: str, db: Session = Depends(get_db)) -> dict:
     return data
 
 
+@router.get("/api/workbench/items/{item_id}/files")
+def work_item_file(item_id: str, path: str, db: Session = Depends(get_db)) -> FileResponse:
+    item, project = _knowledge_item(item_id, db)
+    package = work_package_path(item, project)
+    relative = Path(path)
+    if package is None or relative.is_absolute():
+        raise HTTPException(status_code=404, detail="工作包文件不存在")
+    file = (package / relative).resolve()
+    if not file.is_relative_to(package) or not file.is_file():
+        raise HTTPException(status_code=404, detail="工作包文件不存在")
+    # 文本在新标签直接阅读，其余成果下载；不执行工作包中的 HTML/JS。
+    text = file.suffix.lower() in {".md", ".txt", ".json", ".sql", ".csv", ".log"}
+    return FileResponse(file, media_type="text/plain; charset=utf-8" if text else "application/octet-stream",
+                        filename=file.name, content_disposition_type="inline" if text else "attachment",
+                        headers={"X-Content-Type-Options": "nosniff"})
+
+
+@router.get("/api/workbench/items/{item_id}/review/context")
+def review_context(item_id: str, db: Session = Depends(get_db)) -> dict:
+    item, project = _knowledge_item(item_id, db)
+    events = db.query(TaskEvent).filter(
+        TaskEvent.work_item_id == item.id,
+        TaskEvent.kind.in_(["review_rejected", "supplement_sent", "supplement_queued"]),
+    ).order_by(TaskEvent.id).all()
+    package = work_package_path(item, project)
+    result = latest_task_result(db, item.id) or {}
+    source = {"result_file": str(package / RESULT_FILE) if package else None,
+              "run_id": result.get("run_id"), "kind": "recorded" if result else "unavailable"}
+    if package:
+        try:
+            result, _ = load_task_result(db, item, package)
+            run = db.query(ExecutionRun).filter_by(work_item_id=item.id).order_by(ExecutionRun.started_at.desc()).first()
+            source.update(kind="work_package", run_id=run.id if run else None)
+        except (OSError, ValueError) as exc:
+            source.update(error="当前结果文件不可用，以下仅为已有记录；详情回读结果文件。", error_type=type(exc).__name__)
+    implementation = {
+        "change_summary": (result.get("report") or {}).get("change", ""),
+        "requirements": [
+            {key: row[key] for key in ("id", "entry", "target", "change", "status", "verification", "evidence") if key in row}
+            for row in result.get("requirements", [])
+        ],
+        "platform_changes": [
+            {key: row[key] for key in ("target", "name", "code", "code_path", "change", "status", "evidence") if key in row}
+            for row in result.get("platform_changes", [])
+        ],
+        "runtime": {key: value for key, value in result.get("runtime", {}).items() if key in {"status", "method", "evidence"}},
+        "verification_summary": (result.get("report") or {}).get("verification", ""),
+        "verification_records": [
+            {**{key: row[key] for key in ("event_id", "run_id", "behavior_revision", "kind", "status", "runtime", "target", "scope", "summary_path") if key in row},
+             "checks": [{key: check[key] for key in ("check_id", "name", "requirement_id", "status", "scope", "view_code", "http_status", "response_code", "evidence", "reason", "reason_code", "superseded_by", "disposition") if key in check}
+                        for check in row.get("checks", [])]}
+            for row in result.get("verification_records", [])
+        ],
+    }
+    return {
+        "work_item_id": item.id, "title": item.title, "description": item.description,
+        "user_prompt": item.prompt, "current_feedback": item.next_prompt,
+        "feedback_history": [
+            {"kind": event.kind, "text": (json.loads(event.payload or "{}") or {}).get("feedback" if event.kind == "review_rejected" else "message", "")}
+            for event in events
+        ],
+        "behavior_revision": result.get("behavior_revision"), "result_source": source,
+        "requirements": [{key: row[key] for key in ("id", "requirement") if key in row} for row in result.get("requirements", [])],
+        "failure_evidence": [
+            {key: row[key] for key in ("symptom", "observed", "source", "hypothesis", "decision") if key in row}
+            for row in result.get("failure_evidence", [])
+        ],
+        "implementation": implementation,
+    }
+
+
 @router.post("/api/workbench/items/{item_id}/delivery/prepare")
 def prepare_item_delivery(item_id: str, payload: DeliveryPrepareRequest, db: Session = Depends(get_db)) -> dict:
     item, project = _knowledge_item(item_id, db)
     try:
-        result = prepare_delivery(db, item, project, payload.run_id, check_only=payload.check_only)
+        result = prepare_delivery(db, item, project, payload.run_id, check_only=payload.check_only, updates=payload.updates)
         db.commit()
         return result
     except ValueError as exc:

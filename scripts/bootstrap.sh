@@ -2,6 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source scripts/node-env.sh
 
 PYTHON_BIN="${PYTHON_BIN:-python3.12}"
 "$PYTHON_BIN" -m venv .venv

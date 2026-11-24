@@ -15,9 +15,31 @@ from models.workbench import Blocker, ExecutionRun, Review, TaskEvent, WorkItem
 def delivery_call(name: str, args: dict) -> bool:
     filename = Path(str(args.get("path") or args.get("file_path") or "")).name
     documents = {CONTRACT["work_package"]["report_file"], CONTRACT["work_package"]["result_file"], "验收矩阵.md"}
-    return (name == "prepare_delivery" or
-            (name in {"write", "edit"} and (filename in documents or re.fullmatch(r"finalize[-_]result\.py", filename) is not None)) or
-            (name == "bash" and re.search(r"finalize[-_]result\.py\b", str(args.get("command") or "")) is not None))
+    if name == "prepare_delivery" or (name in {"write", "edit"} and (
+            filename in documents or re.fullmatch(r"finalize[-_]result\.py", filename) is not None)):
+        return True
+    if name != "bash":
+        return False
+    command = str(args.get("command") or "")
+    if re.search(r"(?:finalize[-_]result|prepare_delivery)\.py\b", command):
+        return True
+    writes = r"write_text\s*\(|write_bytes\s*\(|json\.dump\s*\(|writeFile(?:Sync)?\s*\(|open\([^\n]*[\"'](?:w|a|wb|ab)[\"']"
+    targets = "|".join(re.escape(document) for document in documents)
+    shell_write = rf"(?:>{{1,2}}\s*|\btee\s+(?:-a\s+)?|\bsed\s+-i\s+)[^\n|<>]*(?:{targets})"
+    return (any(document in command for document in documents) and re.search(writes, command) is not None) or re.search(shell_write, command) is not None
+
+
+def delivery_files_state(package: str | None) -> tuple:
+    if not package:
+        return ()
+    states = []
+    for name in (CONTRACT["work_package"]["report_file"], CONTRACT["work_package"]["result_file"], "验收矩阵.md"):
+        try:
+            stat = (Path(package) / name).stat()
+            states.append((stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            states.append(None)
+    return tuple(states)
 
 
 def tool_outcome(result: dict, is_error: bool, roles=()) -> dict:
@@ -72,7 +94,8 @@ def _session_metrics(path: str, mtime_ns: int) -> list[dict]:
                 duration = (message.get("durationMs") or 0) / 1000
                 parts = [p for p in message.get("content", []) if p.get("type") == "toolCall"]
                 phase = "delivery" if any(delivery_call(p.get("name", ""), p.get("arguments") or {}) for p in parts) else None
-                metrics.append({"kind": "model", "start": end - duration, "end": end, "phase": phase})
+                metrics.append({"kind": "model", "start": end - duration, "end": end, "phase": phase,
+                                "tool_call_ids": [p["id"] for p in parts]})
                 for part in message.get("content", []):
                     if part.get("type") == "toolCall":
                         args = part.get("arguments") or {}
@@ -85,7 +108,7 @@ def _session_metrics(path: str, mtime_ns: int) -> list[dict]:
                 metrics.append({
                     "kind": "tool", "start": start,
                     "end": min(end, start + duration / 1000) if duration is not None else end,
-                    "tool": message.get("toolName"), "roles": roles, "phase": phase,
+                    "tool": message.get("toolName"), "roles": roles, "phase": phase, "tool_call_id": message.get("toolCallId"),
                     **tool_outcome(message, bool(message.get("isError")), roles),
                 })
     return metrics
@@ -128,21 +151,34 @@ def item_timing(db: Session, item: WorkItem, *, at: datetime | None = None, sess
     source, missing = "events", []
     # 老任务的完整计时在 Pi 日志中；只在任务结束后补读并缓存，不扫描运行中的会话。
     root = sessions_root or Path.home() / ".pi" / "agent" / "sessions"
-    recorded_runs = {m.get("run_id") for m in metrics}
+    incomplete_delivery_runs = []
     for run in runs:
-        if run.id in recorded_runs:
+        recorded = [m for m in metrics if m.get("run_id") == run.id]
+        if recorded and all(m.get("timing_version", 1) >= 2 for m in recorded):
+            continue
+        if not run.ended_at and recorded:
             continue
         candidates = list(root.glob(f"*/*_{run.session_id}.jsonl")) if run.ended_at else []
         if not candidates:
-            missing.append(run.id)
+            (incomplete_delivery_runs if recorded else missing).append(run.id)
             continue
         path = max(candidates, key=lambda p: p.stat().st_mtime_ns)
         try:
             begin, end = _stamp(run.started_at), _stamp(run.ended_at)
-            metrics.extend(m for m in _session_metrics(str(path), path.stat().st_mtime_ns) if begin <= m["end"] <= end)
+            historical = [m for m in _session_metrics(str(path), path.stat().st_mtime_ns) if begin <= m["end"] <= end]
+            if recorded:
+                # 已有事件只补交付区间；不再次加入模型轮次或工具调用。
+                delivery_spans.extend((m["start"], m["end"]) for m in historical if m.get("phase") == "delivery")
+            else:
+                metrics.extend(historical)
             source = "events+session"
         except (OSError, ValueError):
-            missing.append(run.id)
+            (incomplete_delivery_runs if recorded else missing).append(run.id)
+
+    delivery_ids = {m.get("tool_call_id") for m in metrics if m["kind"] == "tool" and m.get("phase") == "delivery"}
+    for metric in metrics:
+        if metric["kind"] == "model" and delivery_ids.intersection(metric.get("tool_call_ids", [])):
+            metric["phase"] = "delivery"
 
     def duration(rows):
         return round(_seconds([(m["start"], m["end"]) for m in rows], spans, blockers), 3)
@@ -166,4 +202,5 @@ def item_timing(db: Session, item: WorkItem, *, at: datetime | None = None, sess
         "delivery_generation_seconds": round(_seconds(delivery_spans + [(m["start"], m["end"]) for m in metrics if m.get("phase") == "delivery"], spans, blockers), 3),
         "knowledge_capture_seconds": round(_seconds(captures), 3),
         "source": source, "missing_runs": missing,
+        "delivery_generation_incomplete_runs": incomplete_delivery_runs,
     }

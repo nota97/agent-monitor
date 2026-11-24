@@ -4,15 +4,17 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from contracts import CONTRACT
 from models.workbench import ExecutionRun, Project, WorkItem
-from services.task_result_service import RESULT_FILE, load_task_result, result_issues, runtime_soft_warnings
+from services.fuyun_verification_service import verification_issues
+from services.task_result_service import RESULT_FILE, load_task_result, report_deliverables, result_issues, runtime_soft_warnings
 from services.workbench_service import (
-    _acceptance_matrix, acceptance_matrix_markdown, add_event, latest_reviewer_snapshot, work_package_path,
+    _acceptance_matrix, acceptance_matrix_markdown, add_event, work_item_mode, work_package_path,
 )
 
 BEGIN = "<!-- workbench:delivery:start -->"
@@ -24,22 +26,36 @@ def _line(value: str) -> str:
     return " ".join(value.split())
 
 
-def delivery_section(result: dict, reviewer: dict) -> str:
+def delivery_section(result: dict, reviewer: dict, package: Path | None = None) -> str:
     summary = result.get("report") or {}
     changes = list(dict.fromkeys(_line(row["change"]) for row in result["requirements"] if row["change"].strip()))
     change = _line(summary.get("change", "")) or "；".join(changes) or "未记录改动结论"
     verification = _line(summary.get("verification", ""))
     if not verification:
-        applicable = [row for row in result["requirements"] if row["status"] != "n/a"]
-        verification = f"需求验证 {sum(row['verification'] == 'passed' for row in applicable)}/{len(applicable)} 项通过" if applicable else "无适用验证项"
+        verification = ("本轮检查结果及范围见验证明细；业务覆盖范围以实际业务验证证据为准"
+                        if result.get("verification_records") else "验证范围及原失败复验结果未概括，详见任务结果中的逐项证据")
+    checks = {row["id"]: row for row in result.get("acceptance", [])}
+    scope_notes = []
+    for key, label in (("code", "局部测试/静态检查"), ("platform", "配置回读")):
+        row = checks.get(key)
+        if row and row.get("evidence", "").strip():
+            status = {"passed": "已记录通过", "failed": "未通过", "pending": "待验证", "n/a": "不适用"}.get(row["status"], row["status"])
+            scope_notes.append(f"{label}：{status}，范围见证据")
+    if scope_notes:
+        verification += "；" + "；".join(scope_notes)
+    unavailable = [check.get("name") or check["check_id"] for record in result.get("verification_records", [])
+                   for check in record.get("checks", []) if check.get("disposition", {}).get("status") == "sample_unavailable"]
+    if unavailable:
+        verification += "；样本不可用，已按人工决策转待验证（原断言失败保留）：" + "、".join(unavailable)
     runtime = result["runtime"]
     if runtime["status"] == "passed":
         verification += "；业务验证通过（仅已记录范围）"
     elif runtime["status"] == "n/a":
         verification += "；业务验证不适用"
-    if reviewer.get("execution_status") == "skipped":
+    execution = reviewer.get("execution_status")
+    if execution == "skipped" or (execution != "completed" and (summary.get("standards") or summary.get("spec"))):
         standards, spec = summary.get("standards") or "未记录", summary.get("spec") or "未记录"
-        review_note = "（主 Agent 自检，独立复核未启用）"
+        review_note = "（主 Agent 自检，独立复核未启用）" if execution == "skipped" else "（主 Agent 自检，独立复核未完成）"
     else:
         standards, spec = reviewer.get("standards_status") or "unknown", reviewer.get("spec_status") or "unknown"
         review_note = "" if reviewer.get("execution_status") == "completed" else "（独立复核未完成）"
@@ -50,26 +66,46 @@ def delivery_section(result: dict, reviewer: dict) -> str:
     todo = summary.get("todo", "").strip()
     if todo:
         todos.append(_line(todo))
-    elif runtime["status"] in {"pending", "failed"}:
-        todos.append(_line(runtime["evidence"]) or "补齐实际入口、输入及预期后验证，详见任务结果")
     unverified = [row["id"] for row in result["requirements"] if row["status"] != "n/a" and row["verification"] == "pending"]
     if unverified and not todo and runtime["status"] not in {"pending", "failed"}:
         todos.append(f"另有{len(unverified)}项需求待验，见验证明细")
     blockers = reviewer.get("blockers")
     if blockers and blockers.strip().lower() not in {"none", "无"}:
         todos.append("复核阻断：" + _line(blockers))
-    lines = [COMPACT, BEGIN, f"**改动：** {change}", "", f"**验证：** {verification}"]
+    lines = [COMPACT, BEGIN, f"**改动：** {change}"]
+    details = [value for value in changes if value != change]
+    if details:
+        lines.extend(["", *[f"- {value}" for value in details]])
+    artifacts = report_deliverables(result, package)
+    if artifacts:
+        lines.extend(["", "**成果文件：**", "", *[f"- [{row['title']}]({quote(row['path'])})" for row in artifacts]])
     if todos:
         lines.extend(["", "**待办：** " + "；".join(todos)])
+    lines.extend(["", "<details>", "<summary>验证结论与覆盖范围</summary>", "", f"**验证：** {verification}"])
     evidence_dir = CONTRACT["work_package"]["evidence_dir"]
-    lines.extend(["", f"**证据：** [验证及变更明细]({RESULT_FILE}) · [验收矩阵](验收矩阵.md) · [原始记录]({evidence_dir}/)", END])
+    lines.extend(["", f"**证据：** [验证及变更明细]({RESULT_FILE}) · [验收矩阵](验收矩阵.md) · [原始记录]({evidence_dir}/)", "", "</details>", END])
     return "\n".join(lines)
 
 
-def prepare_delivery(db: Session, item: WorkItem, project: Project, run_id: str | None = None, *, check_only: bool = False) -> dict:
+def _delivery_artifact_issues(item: WorkItem, package: Path) -> list[str]:
+    if work_item_mode(item) != "delivery":
+        return []
+    issues = []
+    # 报告和矩阵由本入口生成；缺文件不阻断生成，只拦截不安全的写入目标。
+    for name in ("验收矩阵.md", CONTRACT["work_package"]["report_file"]):
+        path = package / name
+        if (path.exists() or path.is_symlink()) and (
+                not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(package.resolve())):
+            issues.append(f"交付文件不能是符号链接、目录或越出工作包：{name}")
+    return issues
+
+
+def prepare_delivery(db: Session, item: WorkItem, project: Project, run_id: str | None = None, *, check_only: bool = False, updates: dict | None = None) -> dict:
     started = time.monotonic()
     if not check_only and item.status not in {"running", "blocked", "review"}:
         raise ValueError("只有执行中或待复核任务可以生成交付材料；历史任务可使用 check_only")
+    if updates and item.status == "done":
+        raise ValueError("历史任务仅可检查现有结果，不能提交更新")
     if run_id:
         run = db.get(ExecutionRun, run_id)
         if run is None or run.work_item_id != item.id:
@@ -85,28 +121,28 @@ def prepare_delivery(db: Session, item: WorkItem, project: Project, run_id: str 
         latest = db.query(ExecutionRun).filter_by(work_item_id=item.id).order_by(ExecutionRun.started_at.desc()).first()
         run_id = latest.id if latest else None
     try:
-        result, notes = load_task_result(db, item, package)
+        result, notes = load_task_result(db, item, package, updates=updates, run_id=run_id)
     except (OSError, ValueError, ValidationError) as exc:
         if isinstance(exc, ValidationError):
             issues = [".".join(map(str, e["loc"])) + ": " + e["msg"] for e in exc.errors()]
         else:
             issues = [str(exc)]
         return {"valid": False, "issues": issues, "soft_warnings": [], "generated": []}
-    issues = result_issues(result)
+    issues = [*result_issues(result), *verification_issues(db, item.id, run_id, result, package), *_delivery_artifact_issues(item, package)]
     response = {"valid": not issues, "issues": issues, "soft_warnings": runtime_soft_warnings(result),
                 "normalization_notes": notes, "generated": []}
     if issues:
         return response
-    report = delivery_section(result, latest_reviewer_snapshot(db, item.id, run_id, result["behavior_revision"])) + "\n"
+    report = delivery_section(result, result["reviewer"], package) + "\n"
     response["summary"] = report.replace(COMPACT, "").replace(BEGIN, "").replace(END, "").strip()
     if check_only:
         return response
 
     matrix = _acceptance_matrix(item)
-    updates = {row["id"]: row for row in result["acceptance"]}
+    acceptance_updates = {row["id"]: row for row in result["acceptance"]}
     # 旧工作包没有 acceptance 时保持原有状态；业务层始终以 runtime 为准。
     for row in matrix:
-        update = updates.get(row["id"])
+        update = acceptance_updates.get(row["id"])
         if update:
             row.update(status=update["status"], evidence=update["evidence"])
         if row["id"] == "runtime":

@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { commandConfirmationReason, investigationMutationReason, reviewerDisabledReason, writeConfirmationReason } from "../extensions/workbench-gate-policy.mjs";
+import { investigationMutationReason, reviewerDisabledReason } from "../extensions/workbench-gate-policy.mjs";
+import { commandConfirmationReason, writeConfirmationReason } from "../extensions/execution-safety.mjs";
 import { formatScoutEvidence } from "../extensions/workbench-scout-format.mjs";
 
 const cwd = "/workspace/project";
@@ -49,6 +50,10 @@ test("探索任务只升级后才允许修改", () => {
 	assert.match(investigationMutationReason("fuyun_write"), /升级为普通变更/);
 	assert.match(investigationMutationReason("fuyun_create"), /升级为普通变更/);
 	assert.match(investigationMutationReason("fuyun_batch_apply"), /升级为普通变更/);
+	assert.match(investigationMutationReason("fuyun_schema", { apply: true }), /升级为普通变更/);
+	assert.match(investigationMutationReason("fuyun_schema", { recover: true }), /升级为普通变更/);
+	assert.match(investigationMutationReason("fuyun_schema", { resume: true }), /升级为普通变更/);
+	assert.equal(investigationMutationReason("fuyun_schema", { action: "table" }), undefined);
 	assert.match(investigationMutationReason("bash", { command: "mkdir -p work/evidence" }), /升级为普通变更/);
 	assert.match(investigationMutationReason("bash", { command: "curl -X POST /api/eform/manage/actAppForm/edit" }), /升级为普通变更/);
 	assert.equal(investigationMutationReason("bash", { command: "rg -n formCode src" }), undefined);

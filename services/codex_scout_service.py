@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -41,15 +40,6 @@ def _codex_environment() -> dict[str, str]:
     if node_bin:
         environment["PATH"] = os.pathsep.join([node_bin, environment.get("PATH", "")])
     return environment
-
-
-def review_escalation_executor() -> str:
-    configured = getattr(get_settings().workbench, "review_escalation_executor", "codex")
-    return configured if configured in {"codex", "rclaude"} else "codex"
-
-
-def review_escalation_label() -> str:
-    return "rClaude" if review_escalation_executor() == "rclaude" else "Codex"
 
 
 def _escalation_prompt(item: WorkItem, project: Project, failure_context: str) -> str:
@@ -128,67 +118,5 @@ def run_codex_escalation(item: WorkItem, project: Project, failure_context: str)
     return CodexEscalationResult(summary=summary[:MAX_ESCALATION_OUTPUT_CHARS], artifact_path=artifact_path)
 
 
-def _rclaude_summary(output: str) -> tuple[str, str]:
-    summary = ""
-    for line in output.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if event.get("type") == "result":
-            result = str(event.get("result") or "").strip()
-            if event.get("is_error"):
-                return "", result or "rClaude 执行失败"
-            if result:
-                summary = result
-            continue
-        message = event.get("message")
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            summary = content.strip() or summary
-        elif isinstance(content, list):
-            text = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("type") == "text").strip()
-            summary = text or summary
-    return summary, ""
-
-
-def run_rclaude_escalation(item: WorkItem, project: Project, failure_context: str) -> CodexEscalationResult:
-    config = get_settings().workbench
-    artifact_path = ESCALATION_OUTPUT_DIR / f"{item.id}.md"
-    command = [config.rclaude_bin, "--workbench"]
-    try:
-        result = subprocess.run(
-            command,
-            cwd=project.repo_path,
-            input=_escalation_prompt(item, project, failure_context),
-            capture_output=True,
-            text=True,
-            timeout=config.codex_escalation_timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return CodexEscalationResult(summary="", error=f"rClaude 协助诊断超时（{config.codex_escalation_timeout_seconds} 秒）")
-    except OSError as exc:
-        return CodexEscalationResult(summary="", error=f"rClaude 协助诊断无法启动：{exc}")
-
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or f"rClaude exited with {result.returncode}").strip()
-        return CodexEscalationResult(summary="", error=f"rClaude 协助诊断失败：{detail[:1000]}")
-    summary, stream_error = _rclaude_summary(result.stdout or "")
-    if stream_error:
-        return CodexEscalationResult(summary="", error=f"rClaude 协助诊断失败：{stream_error[:1000]}")
-    if not summary:
-        return CodexEscalationResult(summary="", error="rClaude 协助诊断未返回结论")
-    ESCALATION_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    artifact_path.write_text(summary, encoding="utf-8")
-    return CodexEscalationResult(summary=summary[:MAX_ESCALATION_OUTPUT_CHARS], artifact_path=artifact_path)
-
-
 def run_review_escalation(item: WorkItem, project: Project, failure_context: str) -> CodexEscalationResult | None:
-    if not get_settings().workbench.codex_escalation_enabled:
-        return None
-    if review_escalation_executor() == "rclaude":
-        return run_rclaude_escalation(item, project, failure_context)
     return run_codex_escalation(item, project, failure_context)

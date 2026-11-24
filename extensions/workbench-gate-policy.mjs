@@ -10,14 +10,6 @@ export function reviewerDisabledReason(toolName, input, enabled) {
 	return undefined;
 }
 
-// 收窄版（2026-08-14）：install 类与裸 ssh/scp/rsync 放行——危险载荷（ssh 内含 rm -rf 等）
-// 已由 gali-workflow 的 isDangerous 对整条命令兜底；rsync 仅在带 --delete 时确认。
-const guardedCommands = [
-	/\bgit\s+push\b/i,
-	/\b(launchctl|docker|kubectl)\b/i,
-	/\brsync\b[^\n]*--delete/i,
-];
-
 // 探索期不可豁免的修改命令：装依赖、git 写操作、原地编辑、浮云 manage 接口、SQL 写。
 const investigationMutationCommands = [
 	/\binstall\b/,
@@ -52,15 +44,10 @@ function redirectsMutate(command) {
 }
 
 const temporaryRoots = [os.tmpdir(), "/tmp", "/private/tmp"].map((root) => path.resolve(root));
-const galiXXXRoot = "/Users/gali/GALIXXX";
 
 function isInside(target, root) {
 	const relative = path.relative(root, target);
 	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-}
-
-export function commandConfirmationReason(command) {
-	return guardedCommands.some((pattern) => pattern.test(command)) ? `执行受限命令：\n${command}` : undefined;
 }
 
 export function investigationMutationReason(toolName, input = {}, cwd = process.cwd()) {
@@ -70,19 +57,10 @@ export function investigationMutationReason(toolName, input = {}, cwd = process.
 		return "探索任务默认只读，修改文件前需要升级为普通变更。";
 	}
 	if (["fuyun_write", "fuyun_create", "fuyun_batch_apply"].includes(toolName)) return "探索任务默认只读，写入浮云配置前需要升级为普通变更。";
+	if (toolName === "fuyun_schema" && (input.apply || input.recover || input.resume)) return "探索任务默认只读，创建基础对象前需要升级为普通变更。";
 	if (toolName !== "bash") return undefined;
 	const command = String(input.command || "");
 	return investigationMutationCommands.some((pattern) => pattern.test(command)) || fileCallsMutate(command) || redirectsMutate(command)
 		? "探索任务默认只读，执行该修改命令前需要升级为普通变更。"
 		: undefined;
-}
-
-export function writeConfirmationReason(target, cwd) {
-	const resolved = path.resolve(cwd, target);
-	if (
-		isInside(resolved, path.resolve(cwd)) ||
-		isInside(resolved, galiXXXRoot) ||
-		temporaryRoots.some((root) => isInside(resolved, root))
-	) return undefined;
-	return `修改项目目录外文件：\n${resolved}`;
 }

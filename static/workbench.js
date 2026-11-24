@@ -28,27 +28,39 @@ function escapeHtml(value = "") {
   return String(value).replace(/[&<>"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char]);
 }
 
-function inlineMarkdown(value) {
-  return escapeHtml(value)
+function inlineMarkdown(value, itemId) {
+  const format = (text) => escapeHtml(text)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>");
+  return String(value).split(/(\[[^\]\n]+\]\([^\s)]+\))/g).map(part => {
+    const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (!link) return format(part);
+    const [, label, path] = link;
+    let href = /^https?:\/\//i.test(path) ? path : "";
+    if (itemId && !/^[\/\\]|[:\\]/.test(path) && !path.split("/").includes("..") && !path.endsWith("/")) {
+      let localPath = path;
+      try { localPath = decodeURIComponent(path); } catch { /* 保留文件名中的字面百分号。 */ }
+      href = `/api/workbench/items/${encodeURIComponent(itemId)}/files?path=${encodeURIComponent(localPath)}`;
+    }
+    return href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${format(label)}</a>` : format(part);
+  }).join("");
 }
-function reportMarkdown(text) {
+function reportMarkdown(text, itemId) {
   const lines = String(text || "").replace(/\r/g, "").split("\n"); const output = []; let paragraph = []; let list = null; let code = null;
-  const flushParagraph = () => { if (paragraph.length) output.push(`<p>${paragraph.map(inlineMarkdown).join("<br>")}</p>`); paragraph = []; };
-  const flushList = () => { if (!list) return; output.push(`<${list.type}>${list.items.map((item) => `<li>${inlineMarkdown(item)}</li>`).join("")}</${list.type}>`); list = null; };
+  const flushParagraph = () => { if (paragraph.length) output.push(`<p>${paragraph.map(line => inlineMarkdown(line, itemId)).join("<br>")}</p>`); paragraph = []; };
+  const flushList = () => { if (!list) return; output.push(`<${list.type}>${list.items.map((item) => `<li>${inlineMarkdown(item, itemId)}</li>`).join("")}</${list.type}>`); list = null; };
   for (const line of lines) {
     if (/^\s*```/.test(line)) { flushParagraph(); flushList(); if (code) { output.push(`<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`); code = null; } else code = []; continue; }
     if (code) { code.push(line); continue; }
-    if (/^<!-- workbench:delivery:(start|end) -->$/.test(line.trim())) continue;
+    if (/^<!-- workbench:/.test(line.trim())) continue;
     const summary = line.trim().match(/^<summary>(.*?)<\/summary>$/);
     if (line.trim() === "<details>" || line.trim() === "</details>" || summary) {
-      flushParagraph(); flushList(); output.push(summary ? `<summary>${inlineMarkdown(summary[1])}</summary>` : line.trim()); continue;
+      flushParagraph(); flushList(); output.push(summary ? `<summary>${inlineMarkdown(summary[1], itemId)}</summary>` : line.trim()); continue;
     }
     const heading = line.match(/^\s{0,3}(#{1,4})\s+(.+?)\s*#*\s*$/); const bullet = line.match(/^\s*[-*+]\s+(.+)$/); const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (!line.trim()) { flushParagraph(); flushList(); continue; }
-    if (heading) { flushParagraph(); flushList(); const level = Math.min(heading[1].length + 1, 5); output.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`); continue; }
+    if (heading) { flushParagraph(); flushList(); const level = Math.min(heading[1].length + 1, 5); output.push(`<h${level}>${inlineMarkdown(heading[2], itemId)}</h${level}>`); continue; }
     if (bullet || ordered) { flushParagraph(); const type = bullet ? "ul" : "ol"; if (!list || list.type !== type) { flushList(); list = { type, items: [] }; } list.items.push((bullet || ordered)[1]); continue; }
     flushList(); paragraph.push(line);
   }
@@ -57,12 +69,15 @@ function reportMarkdown(text) {
 function reportParts(text) {
   const lines = String(text || "").replace(/\r/g, "").split("\n");
   const sectionHeading = /^\s*(#{1,6})\s+(.+?)\s*#*\s*$/;
-  const secondaryHeading = /(验收矩阵|验证记录|验证结果|待人工验证|^验证$)/;
+  const secondaryHeading = /(验收矩阵|验证记录|验证结果|验证结论|待人工验证|^验证$|^证据$)/;
   const kept = []; const secondary = []; let target = kept;
-  for (const line of lines) {
-    const match = line.match(sectionHeading);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (line.trim() === "<details>" && /<summary>验证结论/.test(lines[index + 1] || "")) { target = secondary; index++; continue; }
+    if (line.trim() === "</details>" && target === secondary) { target = kept; continue; }
+    const match = line.match(sectionHeading) || line.match(/^\s*\*\*([^*：:]+)[：:]?\*\*/);
     if (match) {
-      const title = match[2].replace(/[：:]$/, "").trim();
+      const title = (match[2] || match[1]).replace(/[：:]$/, "").trim();
       if (/浮云平台变更|平台变更|本轮追加的平台变更/.test(title)) { target = null; continue; }
       target = secondaryHeading.test(title) ? secondary : kept;
     }
@@ -70,13 +85,29 @@ function reportParts(text) {
   }
   return { primary: kept.join("\n").trim(), secondary: secondary.join("\n").trim() };
 }
-function reportHtml(text) {
+function reportHtml(text, itemId) {
   const parts = reportParts(text);
-  return `<div class="report-markdown">${reportMarkdown(parts.primary)}</div>`;
+  return `<div class="report-markdown">${reportMarkdown(parts.primary, itemId)}</div>`;
 }
-function reportSecondaryHtml(text) {
+function reportSecondaryHtml(text, itemId) {
   const secondary = reportParts(text).secondary;
-  return secondary ? `<section class="detail-section report-secondary"><h3>验证与待人工确认</h3><div class="summary-box"><div class="report-markdown">${reportMarkdown(secondary)}</div></div></section>` : "";
+  return secondary ? `<section class="detail-section"><details><summary>验证结论与覆盖范围</summary><div class="summary-box report-markdown">${reportMarkdown(secondary, itemId)}</div></details></section>` : "";
+}
+
+function completionReportHtml(item) {
+  const result = item.task_result;
+  let body = reportHtml(item.result_summary, item.id);
+  if (result && !result.issues?.length) {
+    const summary = result.report?.change || "";
+    const changes = [...new Set(result.requirements.filter(row => row.status !== "n/a").map(row => row.change?.trim()).filter(Boolean))];
+    body = `<div class="report-markdown">${summary ? `<p>${inlineMarkdown(summary, item.id)}</p>` : ""}${changes.filter(change => change !== summary).length ? `<ul>${changes.filter(change => change !== summary).map(change => `<li>${inlineMarkdown(change, item.id)}</li>`).join("")}</ul>` : ""}${!summary && !changes.length ? reportHtml(item.result_summary, item.id) : ""}</div>`;
+    if (result.report?.todo) body += `<p><strong>待办：</strong>${inlineMarkdown(result.report.todo, item.id)}</p>`;
+  }
+  const artifacts = item.deliverables || [];
+  if (artifacts.length) body += `<div class="report-deliverables"><strong>成果文件</strong><ul>${artifacts.map(row => `<li><a href="/api/workbench/items/${encodeURIComponent(item.id)}/files?path=${encodeURIComponent(row.path)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.title)}</a></li>`).join("")}</ul></div>`;
+  const alerts = [...(result?.issues || []), ...(result?.runtime?.status === "failed" ? ["业务验证失败，需处理后再确认。"] : [])];
+  if (alerts.length) body += `<p class="knowledge-warning">${escapeHtml(alerts.join("；"))}</p>`;
+  return `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${body}</div></section>`;
 }
 
 function renderReviewImages() {
@@ -260,7 +291,7 @@ function taskCard(item, index) {
   const live = item.status === "running" ? '<span class="live-dot"></span>' : "";
   const description = item.error || item.description || item.result_summary || "等待 Agent 处理";
   const sessionId = item.session_id || "待分配";
-  const reportRefresh = ["review", "done"].includes(item.status) && item.executor !== "rclaude" && item.session_id
+  const reportRefresh = ["review", "done"].includes(item.status) && item.session_id
     ? `<button type="button" class="card-refresh" data-report-refresh="${item.id}" aria-label="刷新 Agent 报告" title="刷新 Agent 报告"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 3v5h-5"/></svg></button>`
     : "";
   return `<article class="task-card" data-item="${item.id}" style="--order:${index || 0}">
@@ -295,6 +326,8 @@ async function openItem(itemId, quiet = false) {
       item.result_summary,
       item.acceptance_matrix,
       item.task_result,
+      item.fuyun_change_rounds,
+      item.deliverables,
       item.knowledge_usage,
       item.timing,
       item.blocker?.id,
@@ -317,9 +350,18 @@ async function openItem(itemId, quiet = false) {
 }
 
 function platformChangesHtml(item) {
-  const changes = item.fuyun_changes || [];
-  if (!changes.length) return item.fuyun_change_summary ? `<section class="detail-section"><h3>浮云平台变更</h3><div class="summary-box">${escapeHtml(item.fuyun_change_summary)}</div></section>` : "";
-  return `<section class="detail-section"><h3>浮云平台变更 <small>共 ${changes.length} 项</small></h3><div class="platform-changes">${changes.map(change => `<article class="platform-change">
+  const rounds = item.fuyun_change_rounds?.length ? item.fuyun_change_rounds
+    : [{ round: null, changes: item.fuyun_changes || [], summary: item.fuyun_change_summary }];
+  if (!rounds.some(group => group.changes.length || group.summary)) return "";
+  return `<section class="detail-section"><h3>浮云平台变更</h3>${rounds.map(group => `<div class="platform-change-round">
+    <h4>${group.round ? `第 ${escapeHtml(group.round)} 轮改动` : "历史变更（轮次未记录）"}${group.changes.length ? `<small>${group.changes.length} 项</small>` : ""}</h4>
+    ${group.changes.length ? `<div class="platform-changes">${group.changes.map(platformChangeHtml).join("")}</div>`
+      : `<div class="summary-box">${escapeHtml(group.summary || "本轮未记录新增浮云变更。")}</div>`}
+  </div>`).join("")}</section>`;
+}
+
+function platformChangeHtml(change) {
+  return `<article class="platform-change">
     <div class="platform-change-head"><strong>${escapeHtml(change.name)}</strong><span>${escapeHtml(change.status)}</span></div>
     <p>平台编码：<code>${escapeHtml(change.code || "未记录")}</code></p>
     <p>本轮改动：${escapeHtml(change.description || change.properties.find(property => property.label === "本轮改动")?.value || "未单独记录，展开查看详情")}</p>
@@ -332,7 +374,7 @@ function platformChangesHtml(item) {
     ${change.version_basis ? `<p class="platform-change-version">${escapeHtml(change.version_basis)}</p>` : ""}
     ${change.evidence.length ? `<p>证据（${change.evidence.length} 份）</p><ul>${change.evidence.map(path => `<li>${escapeHtml(path)}</li>`).join("")}</ul>` : ""}
     </details>
-  </article>`).join("")}</div></section>`;
+  </article>`;
 }
 
 function detailHtml(item) {
@@ -345,14 +387,13 @@ function detailHtml(item) {
     <button class="icon-button" data-sheet-close>×</button>
   </header>
   ${actionHtml(item)}
-  ${item.result_summary ? `<section class="detail-section"><h3>Agent 完成报告</h3><div class="summary-box">${reportHtml(item.result_summary)}</div></section>` : ""}
+  ${item.result_summary || item.deliverables?.length ? completionReportHtml(item) : ""}
   ${platformChangesHtml(item)}
+  ${item.task_result ? taskResultHtml(item.task_result) : reportSecondaryHtml(item.result_summary, item.id)}
   <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
   ${item.supplemental_description ? `<section class="detail-section"><h3>用户补充说明</h3><div class="detail-description">${escapeHtml(item.supplemental_description)}</div></section>` : ""}
   ${item.work_package_path ? `<section class="detail-section"><h3>工作包</h3><div class="detail-description">${escapeHtml(item.work_package_path)}</div></section>` : ""}
   ${acceptanceMatrixHtml(item.acceptance_matrix)}
-  ${taskResultHtml(item.task_result)}
-  ${reportSecondaryHtml(item.result_summary)}
   ${knowledgeUsageHtml(item.knowledge_usage)}
   <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>
   ${sessionHtml(item)}
@@ -368,7 +409,7 @@ function timingHtml(timing) {
     其中模型响应：${duration(timing.model_seconds)}（${timing.model_turns}轮） · 代码探查：${duration(timing.code_scout_seconds)} · Reviewer：${duration(timing.reviewer_seconds)}<br>
     定向验证：${duration(timing.verification_seconds || 0)}（${timing.verification_calls || 0}次） · 交付文件生成：${duration(timing.delivery_generation_seconds)}<br>
     自动沉淀：${duration(timing.knowledge_capture_seconds)}<br>
-    <small>执行时间已扣除人工阻塞；并行工具按时间区间合并。${timing.missing_runs.length ? "部分运行缺少细分计时记录。" : ""}</small>
+    <small>执行时间已扣除人工阻塞；并行工具按时间区间合并。${timing.missing_runs.length ? "部分运行缺少细分计时记录。" : ""}${timing.delivery_generation_incomplete_runs?.length ? "部分历史运行缺少会话日志，交付文件生成耗时可能偏低。" : ""}</small>
   </div></section>`;
 }
 
@@ -378,13 +419,19 @@ function taskResultHtml(result) {
   const runtimeStatuses = { pending: "待验证（软约束）", passed: "已验证", failed: "未通过", "n/a": "不适用（软约束）" };
   const rows = result.requirements.map((row) => `<li><strong>${escapeHtml(row.id)} · ${escapeHtml(row.requirement)}</strong><br>${escapeHtml(statuses[row.status])} · ${escapeHtml(row.entry || "入口待定位")} → ${escapeHtml(row.target || "对象待定位")}<br>${escapeHtml(row.change)}<br>验证：${escapeHtml(statuses[row.verification])}${row.evidence ? ` · ${escapeHtml(row.evidence)}` : ""}</li>`).join("");
   const softWarnings = result.soft_warnings || [];
-  return `<section class="detail-section"><details><summary>需求入口覆盖与业务验证</summary><div class="summary-box"><ul>${rows}</ul><p>业务验证：${escapeHtml(runtimeStatuses[result.runtime.status] || result.runtime.status)} · ${escapeHtml(result.runtime.evidence || "尚无业务执行证据")}</p>${softWarnings.length ? `<p>软提醒：${escapeHtml(softWarnings.join("；"))}</p>` : ""}${result.issues.length ? `<p>${escapeHtml(result.issues.join("；"))}</p>` : ""}</div></details></section>`;
+  const checks = result.acceptance || [];
+  const scopes = [["code", "局部测试 / 静态检查"], ["platform", "配置回读"]].map(([id, label]) => {
+    const check = checks.find(row => row.id === id);
+    return `<p>${label}：${escapeHtml(check ? statuses[check.status] || check.status : "未记录")} · ${escapeHtml(check?.evidence || "覆盖范围未记录")}</p>`;
+  }).join("");
+  const failures = (result.failure_evidence || []).map(row => `<li>${escapeHtml(row.symptom)}<br>原观察：${escapeHtml(row.observed)}<br>来源：${escapeHtml(row.source)}<br>决策：${escapeHtml(row.decision)}</li>`).join("");
+  return `<section class="detail-section"><details><summary>验证结论与覆盖范围</summary><div class="summary-box"><p>${escapeHtml(result.report?.verification || "原失败复验结果与验证范围尚未概括，不能据测试数量判断修复。")}</p>${scopes}<p>真实接口 / 业务验证：${escapeHtml(runtimeStatuses[result.runtime.status] || result.runtime.status)} · ${escapeHtml(result.runtime.evidence || "尚无业务执行证据")}</p>${result.report?.todo ? `<p>未验证范围 / 待办：${escapeHtml(result.report.todo)}</p>` : ""}${softWarnings.length ? `<p>软提醒：${escapeHtml(softWarnings.join("；"))}</p>` : ""}${result.issues.length ? `<p>${escapeHtml(result.issues.join("；"))}</p>` : ""}<details><summary>需求入口与失败证据</summary><ul>${rows}</ul>${failures ? `<p>原失败记录（修复后结果以对应验证证据为准）：</p><ul>${failures}</ul>` : "<p>未记录原失败复现证据。</p>"}</details></div></details></section>`;
 }
 
 function acceptanceMatrixHtml(matrix) {
   if (!Array.isArray(matrix) || !matrix.length) return "";
-  const rows = matrix.map((row) => `<tr><td>${escapeHtml(row.layer || row.id)}</td><td>${row.required ? "必检" : "确认适用"}</td><td>${escapeHtml(row.requirement || "")}</td><td>${escapeHtml(row.verification || "")}</td><td>${escapeHtml(row.status || "pending")}</td></tr>`).join("");
-  return `<section class="detail-section"><h3>跨层验收矩阵</h3><div class="matrix-scroll"><table class="acceptance-matrix"><thead><tr><th>层</th><th>范围</th><th>验收要求</th><th>验证方式</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+  const rows = matrix.map((row) => `<tr><td>${escapeHtml(row.layer || row.id)}</td><td>${row.required ? "任务相关" : "按实际改动"}</td><td>${escapeHtml(row.requirement || "")}</td><td>${escapeHtml(row.verification || "")}</td><td>${escapeHtml(row.status || "pending")}</td></tr>`).join("");
+  return `<section class="detail-section"><details><summary>跨层验收矩阵</summary><div class="matrix-scroll"><table class="acceptance-matrix"><thead><tr><th>层</th><th>范围</th><th>验收要求</th><th>验证方式</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></details></section>`;
 }
 
 function knowledgeUsageHtml(record) {
@@ -425,17 +472,17 @@ function moduleHtml(item) {
 
 function sessionHtml(item) {
   const sessionId = item.session_id;
-  const isRClaude = item.executor === "rclaude";
-  const command = sessionId ? (isRClaude ? `rclaude --workbench (${sessionId})` : `pi --session ${sessionId}`) : "任务开始后自动分配";
-  if (isRClaude) return `<section class="session-panel"><div><span>RCLAUDE RUN</span><code title="${escapeHtml(command)}">${escapeHtml(sessionId || "待分配")}</code><small>远端只读排查不支持会话续接或工作台交互。</small></div></section>`;
+  const profile = item.execution_profile;
+  const escalation = profile?.level ? `<small>升级目标：${escapeHtml(profile.model || "原模型")} / xhigh；生效结果见执行记录。</small>` : "";
+  const command = sessionId ? `pi --session ${sessionId}` : "任务开始后自动分配";
   const actions = item.status === "running"
-    ? `<div class="session-actions"><button class="runtime-button" data-pi-action="reload" data-id="${item.id}">重新加载配置</button><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div>`
+    ? `<div class="session-actions"><button class="runtime-button" data-pi-action="reload" data-id="${item.id}">重新加载配置</button><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">继承经验，开启新会话</button></div>`
     : item.status === "blocked"
-    ? `<div class="session-actions"><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div>`
+    ? `<div class="session-actions"><button class="runtime-button danger" data-pi-action="restart" data-id="${item.id}">安全重启 Pi</button><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">继承经验，开启新会话</button></div>`
     : ["review", "failed"].includes(item.status)
-      ? `<div class="session-actions"><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div>`
+      ? `<div class="session-actions"><button class="runtime-button danger" data-pi-action="new-session" data-id="${item.id}">继承经验，开启新会话</button></div>`
       : "";
-  return `<section class="session-panel"><div><span>SESSION ID</span><code title="${escapeHtml(command)}">${escapeHtml(sessionId || "待分配")}</code>${sessionId ? `<small>终端查看：${escapeHtml(command)}</small>` : ""}</div>${actions}</section>`;
+  return `<section class="session-panel"><div><span>SESSION ID</span><code title="${escapeHtml(command)}">${escapeHtml(sessionId || "待分配")}</code>${sessionId ? `<small>终端查看：${escapeHtml(command)}</small>` : ""}${escalation}</div>${actions}</section>`;
 }
 
 function eventHtml(event) {
@@ -470,7 +517,6 @@ function renderDescription(item) {
 
 function actionHtml(item) {
   if (item.status === "running") {
-    if (item.executor === "rclaude") return `<section class="action-panel"><h3>远端排查执行中</h3><p>rClaude 本轮按单次只读任务执行；完成后会直接归档。</p></section>`;
     return `<section class="action-panel"><h3>补充任务信息</h3><p>补充内容会发送给当前 Pi 会话，不会重启任务或改变任务状态。</p><textarea id="workItemSupplement" rows="3"></textarea><div class="action-row"><button class="button primary" data-supplement="${item.id}">发送给 Pi</button></div></section>`;
   }
   if (item.status === "blocked" && item.blocker) {
@@ -490,10 +536,16 @@ function actionHtml(item) {
         ${item.external_id ? '<input id="resolutionHours" type="number" min="0.1" max="24" step="0.1">' : ""}
         <div class="action-row"><button class="button secondary" data-review="approve" data-skip-redmine="true" data-id="${item.id}">完成任务，保留 Redmine 状态</button><button class="button primary" data-redmine-retry="${item.id}">重试同步</button></div></section>`;
     }
-    return `<section class="action-panel review-panel"><h3>等待你的复核</h3>${failureNotice}<p>根据实际验证结果选择下一步。验证不通过时，补充信息会发送给同一个 Pi 会话继续修改。</p>
+    return `<section class="action-panel review-panel"><h3>等待你的复核</h3>${failureNotice}<p>根据实际验证结果选择下一步。首次功能驳回提高思考等级，同一问题再次驳回切换主执行模型。</p>
       <div class="review-choice reject-choice">
         <div class="review-choice-head"><strong>验证不通过</strong><span>填写实际现象、期望结果、复现步骤或需要补充的内容。</span></div>
         <textarea id="reviewFeedback" rows="3"></textarea>
+        <select id="rejectionKind" aria-label="驳回原因">
+          <option value="failure">功能未通过：同一问题继续修复</option>
+          <option value="new_failure">功能未通过：另一个新问题</option>
+          <option value="adjustment">需求补充 / 文案调整（不计失败）</option>
+          <option value="rollback">仅回退本轮改动（不计失败）</option>
+        </select>
         <div class="review-image-tools"><input id="reviewImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple><button type="button" class="runtime-button" data-review-image-select>粘贴截图或选择图片</button><span>最多 5 张，单张不超过 4 MB</span></div>
         <div id="reviewImagePreview" class="review-image-preview-list"></div>
         <div class="action-row"><button class="button secondary" data-review="reject" data-id="${item.id}">提交意见并继续修改</button></div>
@@ -509,7 +561,7 @@ function actionHtml(item) {
     </section>`;
   }
   if (item.status === "failed") {
-    return `<section class="action-panel warning"><h3>执行失败</h3><p>${escapeHtml(item.error || "Pi 未能完成任务")}</p><div class="action-row"><button class="button primary" data-retry="${item.id}">重新执行</button><button class="button secondary" data-pi-action="new-session" data-id="${item.id}">新会话重启任务</button></div></section>`;
+    return `<section class="action-panel warning"><h3>执行失败</h3><p>${escapeHtml(item.error || "Pi 未能完成任务")}</p><div class="action-row"><button class="button primary" data-retry="${item.id}">重新执行</button><button class="button secondary" data-pi-action="new-session" data-id="${item.id}">继承经验，开启新会话</button></div></section>`;
   }
   return "";
 }
@@ -538,7 +590,6 @@ function openDialog(id) {
     const mode = $("#taskMode");
     if (mode) mode.dataset.touched = "";
     updateTaskModeDefault();
-    updateTaskExecutor();
   }
   clearFormError(dialog.querySelector("form"));
   dialog.showModal();
@@ -566,15 +617,6 @@ function updateTaskModeDefault() {
   const mode = $("#taskMode");
   if (!issue || !mode || mode.dataset.touched) return;
   mode.value = issue.value ? "delivery" : "investigate";
-}
-
-function updateTaskExecutor() {
-  const mode = $("#taskMode");
-  const executor = $("#taskExecutor");
-  if (!mode || !executor) return;
-  const rclaude = executor.querySelector('option[value="rclaude"]');
-  rclaude.disabled = mode.value !== "investigate";
-  if (rclaude.disabled && executor.value === "rclaude") executor.value = "pi";
 }
 
 async function submitProject(event) {
@@ -628,9 +670,8 @@ async function submitTask(event) {
     await request("/api/workbench/items", { method: "POST", body: JSON.stringify(data) });
     form.reset();
     $("#taskMode").dataset.touched = "";
-    updateTaskExecutor();
     dialog.close();
-    showToast(data.executor === "rclaude" ? "任务已加入队列，rClaude 将执行远端排查" : "任务已加入队列，Pi 将自动领取");
+    showToast("任务已加入队列，Pi 将自动领取");
     await refresh();
   } catch (error) {
     showFormError(form, error.message);
@@ -671,7 +712,7 @@ async function handleAction(target) {
     return;
   } else if (target.dataset.piAction) {
     await request(`/api/workbench/items/${target.dataset.id}/pi/${target.dataset.piAction}`, { method: "POST", body: "{}" });
-    showToast(target.dataset.piAction === "reload" ? "已请求 Pi 重新加载配置" : target.dataset.piAction === "new-session" ? "任务已切换到新 session 并重新排队" : "Pi 已安全重启并继续原会话");
+    showToast(target.dataset.piAction === "reload" ? "已请求 Pi 重新加载配置" : target.dataset.piAction === "new-session" ? "已保留任务记录和反馈，新会话将继承改动经验" : "Pi 已安全重启并继续原会话");
     await refresh();
     return;
   } else if (target.dataset.blocker) {
@@ -691,7 +732,8 @@ async function handleAction(target) {
     const feedback = $("#reviewFeedback")?.value.trim();
     if (!feedback) throw new Error("请先填写验证不通过的现象或修改意见");
     const images = await reviewImagePayloads();
-    await request(`/api/workbench/items/${target.dataset.id}/review/reject`, { method: "POST", body: JSON.stringify({ feedback, images }) });
+    const kind = $("#rejectionKind")?.value || "failure";
+    await request(`/api/workbench/items/${target.dataset.id}/review/reject`, { method: "POST", body: JSON.stringify({ feedback, images, rejection_kind: kind === "new_failure" ? "failure" : kind, same_issue: kind !== "new_failure" }) });
     reviewImages.forEach((image) => URL.revokeObjectURL(image.url));
     reviewImages = [];
     showToast("任务已带着复核意见重新排队");
@@ -770,7 +812,7 @@ document.addEventListener("click", async (event) => {
   const action = event.target.closest("[data-module], [data-pi-action], [data-supplement], [data-blocker], [data-review], [data-redmine-retry], [data-retry]");
   if (action) {
     if (action.dataset.piAction === "restart" && !window.confirm("将中止当前操作并复用原 session_id 重启 Pi，确认继续？")) return;
-    if (action.dataset.piAction === "new-session" && !window.confirm("将结束当前会话并生成全新 session，从当前工作区重新开始，确认继续？")) return;
+    if (action.dataset.piAction === "new-session" && !window.confirm("将结束当前会话并开启新会话，保留工作区、原需求和反馈，自动携带精简改动经验。确认继续？")) return;
     action.disabled = true;
     try { await handleAction(action); } catch (error) { showToast(error.message, true); action.disabled = false; }
   }
@@ -824,11 +866,9 @@ document.addEventListener("change", (event) => {
   }
   if (event.target.id === "taskMode") {
     event.target.dataset.touched = "true";
-    updateTaskExecutor();
   }
   if (event.target.matches('#taskForm [name="redmine_issue_id"]')) {
     updateTaskModeDefault();
-    updateTaskExecutor();
   }
 });
 

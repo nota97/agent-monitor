@@ -10,6 +10,7 @@ if [ -f .env ]; then
 fi
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+source scripts/node-env.sh
 
 mkdir -p database logs screenshots
 

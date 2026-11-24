@@ -6,22 +6,26 @@
 
 ## Workbench：任务派发与人工复核
 
-浏览器打开 `http://127.0.0.1:18081/workbench`，可以按项目管理 Pi 开发任务，并将探索排查任务派发给远端 rClaude：
+浏览器打开 `http://127.0.0.1:18081/workbench`，可以按项目管理 Pi 开发任务：
 
 - 添加本地任务或 Redmine 工单编号
 - 新增任务时可独立选择是否启用 Reviewer（默认启用，历史任务保持启用）；关闭后由主 Agent 做 Standards/Spec 自检与验证，变更任务仍进入人工复核，探索任务按原流程归档。该选择在续跑和重启后保留。
 - 本地任务可选三种执行方式：探索排查（只读、直接归档）、普通变更（Git 基线+人工复核）、正式交付（完整工作包）；Redmine 默认正式交付
-- Pi 自动领取队列，同一项目串行执行；rClaude 仅支持单次远端只读排查，完成后直接归档
-- 同一任务首次人工复核驳回后，Pi 立即继续修复，并行启动一次只读诊断；诊断结论会补发给运行中的 Pi，或在下次驳回后交给 Pi；Pi 原有 reviewer 流程不变
+- Pi 自动领取队列，同一项目串行执行
+- 同一任务首次人工复核驳回后，Pi 立即继续修复，并行启动一次只读诊断；诊断以 `steer` 补发给运行中的 Pi，或在后续执行时交给 Pi。成功 RPC 回执只记录已接收/入队，匹配的用户消息进入会话后才记录送达；拒绝、回执超时及入队后未消费均保留待投递，启动/重启也遵守同一确认规则。Pi 原有 reviewer 流程不变。
 - 实时查看任务状态和工具活动
 - 权限或信息不足时暂停并等待处理
 - 查看完成摘要、嵌套源码仓库的 Git 基线/Diff、当前工作包的改动文件名和执行记录
-- 任务启动前生成跨层验收矩阵，并在任务详情中查看矩阵状态
+- 自动生成验收矩阵作为已有结论的索引，不要求六层逐一填写或扩测
 - 知识库不做任务启动前的静态召回。默认由主 Agent 围绕具体对象/行为直接 `knowledge_search` 一次，回读最相关的 1–2 篇实体页；没有具体入口、字段或业务约束增量就停止，转当前代码/配置调查。仅项目名匹配不返回候选，项目名/域名只限定范围。只有直接查询后仍需跨页归纳既有设计时才使用 `knowledge_scout`（独立 pi 进程，仅持 `knowledge_search`/`knowledge_read` 两工具，60 秒预算、最多 4 次搜索、连续 2 次无新页面即硬熔断）；未命中不自动升级探查，超时或失败不重试同一问题。探查证据必须是本人读过的页，负结论须列查证范围；主 Agent 采用前仍须本人 `knowledge_read` 回读，再调用 `knowledge_adopt` 记录具体入口/字段/旧规则及当前核对证据，不能为凑记录采用无关类比。工作台在任务详情展示探查、查询、已读和已采用轨迹。项目目录名与 vault 域名不同名时仍读取知识库 `scripts/domain-overrides.json` 做默认域映射。
 - 知识有效性协议在 vault `_design/knowledge-lifecycle.md`：查询默认排除 retired，review 进入独立 `review_sources`，无元数据保持 legacy；章节回读也返回状态、历史验证日期、适用范围和替代入口。`knowledge_adopt` 拒绝 retired，review 仅允许 `usage=clue`；active/legacy 的实例、版本与环境是否适用仍由当前证据核对。
 - 知识读取返回整页字节的 SHA-256 `read_hash`，并在事件中记录章节和截断情况。`knowledge_adopt` 可传 `section`、`read_hash`；服务端关联本人实际读过的章节/版本，页面变化后要求重读。原 `path + reason` 调用继续可用，自动关联匹配读取记录；无哈希的历史读取需重读，历史事件保持原样。采用理由应说明具体结论、用途和实例边界。任务轨迹展示采用章节，事件保留版本与读取记录 ID。
 - 人工复核后的沉淀要求素材保留结论、适用范围、证据摘录和未验证边界。Agent 输出 `KNOWLEDGE_CAPTURE_RESULT=` 单行 JSON：`written` 附新增 raw 路径，`skipped` 附原因。工作台核对文件存在、属于 raw、新增而非既有素材、带当前任务来源，并记录内容哈希；写入实证完整时允许非零退出，纯文字输出或缺失文件不计成功。事件分为 `knowledge_capture_done` / `knowledge_capture_skipped` / `knowledge_capture_failed`。此校验确认产物身份，不替代事实复核。
-- 复核驳回后携带反馈继续同一任务
+- 人工复核驳回后携带反馈在原会话继续，不自动换会话。需要清理上下文时，手动点击「继承经验，开启新会话」；保留工作区、工作包、原需求、累计反馈和待处理反馈，从既有结果和失败证据生成最多 4800 字符的交接，继承改动结论、失败经验和证据入口，不复制旧对话、不新增总结调用或必填报告。
+- 功能驳回首次将主执行思考等级提高到 `xhigh`，同一问题第二次改由 `gpt-6-astra / xhigh` 主执行（仍由 Pi 承载，沿用原会话；手动新会话继承升级后的配置）；模型不变且已使用更高思考等级时保留。复核时可选择「另一个新问题」重新计次，需求/文案调整和仅回退不计失败，已升级任务不降级。旧 API 未指定原因时按同一问题的功能驳回处理，旧历史不追溯计次。
+- 升级目标保存在任务事件中；每轮启动先通过 Pi RPC 设置并回读实际模型、provider 和思考等级，确认后才发送任务，结果显示在执行记录。模型不可用、等级被降档或回读超时会停止该轮，可修复配置后重试。配置只影响本任务会话，不修改 Pi 全局默认值。功能返工要求先复现本轮失败，再以同一复现验证修复；无法复现先取证，不继续猜测修改。
+- 提示词分工（v3）：首轮用户消息仅提供任务事实、原始需求、用户补充及反馈，正式交付先初始化工作包；续跑只补反馈和历史假设冲突处理，新会话保留原始需求与有来源的交接。`extensions/workbench-guidance.md` 维护通用动作，`workbench-guidance.mjs` 仅拼装当前模式及 Reviewer 策略；交付收尾在 `workbench-delivery.md`，字段类型、枚举与合并协议留在工具定义。旧会话首次续跑仅补一次规则迁移说明，并用 `prompt_policy` 事件记录版本及会话，保留原始需求、授权和证据。
+- 验证与复核分工：主 Agent 加载 `extensions/workbench-verification.md`，独立 Reviewer 与关闭 Reviewer 时的自检共用 `workbench-review-method.md`。Reviewer 启动前，工作台按字段白名单提供原始需求、补充/驳回、行为版本和失败证据；改动摘要与验证记录后置，完整对象、代码片段及长响应改用证据索引，当前结果文件不可读时明确标注历史来源。专项动作在 `workbench-conditional.md`，按任务线索加载；固定规则始终提供实际文件路径和触发条件，供新对象或漏识别时补读。Fuyun 细则引用既有参考文件及门禁，不复制工具协议。业务 pending 仍可交人工复核。
 - 复核通过后可选择提交并推送代码、将 Redmine 工单更新为已解决并登记工时，或仅完成工作台任务
 - 任务完成事件会保存一次结构化闭环快照：`completion_status`、`reviewer`、`business_verification_detail`、`task_result_issues` 和 `soft_warnings`；历史任务没有 Reviewer 结构化事件时显示 `unknown`，不回写 `任务结果.json`
 
@@ -31,7 +35,7 @@ Git 提交默认关闭；勾选后由原任务 Agent 继续执行提交并推送
 ### 执行耗时与统一交付入口
 
 任务详情分别显示 Agent 执行、人工等待、模型响应、代码探查、Reviewer 和自动沉淀时间。执行时间按运行区间累计并扣除人工阻塞，人工复核等待单列；并行工具按区间合并。旧任务仅读对应 Pi 会话日志补充细分计时，不回写历史任务；缺日志时标记不完整。模型响应包含生成和网络等待，不能进一步当作纯思考耗时。
-交付文件生成统计写入报告、结果 JSON、验收矩阵和结果整理脚本的模型响应及工具区间，混合调用按整轮计；它不等于整个交付整理阶段。
+交付文件生成统计写入报告、结果 JSON、验收矩阵和结果整理脚本的模型响应及工具区间，包含 Bash/Python 写入及通过文件变化识别的间接脚本写入；混合调用按整轮计，它不等于整个交付整理阶段。历史任务即使已有计时事件，也会只读补算会话中的漏记区间，不重复累计模型轮次或工具次数；日志缺失时提示可能偏低。
 
 只读统计及同项目、同模式前后对比：
 
@@ -42,9 +46,13 @@ Git 提交默认关闭；勾选后由原任务 Agent 继续执行提交并推送
 
 `code-scout` 预算为 3 分钟，Reviewer 保留 6 分钟；探查每次只定位一个问题，返回最多 5 个关键文件及阶段证据。已知文件/符号直接定位，超时后复用已确认结果。
 
-正式交付时，Agent 只维护 `任务结果.json`：原需求、对象、六层 `acceptance` 和证据保持完整，`report.change/verification/todo` 各写一两句，关闭独立 Reviewer 时另在 `report.standards/spec` 记录自检。调用 `prepare_delivery` 后自动生成「改动、验证、待办（如有）、证据」结果卡片和验收矩阵；报告不写交付状态行，不复制需求表、平台明细、执行过程或同构/克隆清单，简单任务正文约200字。真实数据清空等风险在待办保留一句提醒，详细步骤留 JSON/evidence。旧长报告首次转换时原样归档到 evidence，历史已完成任务不自动重写。旧 JSON 缺少 report 时可继续校验并从现有字段生成摘要。
+正式交付时，Agent 只维护 `任务结果.json`：原需求、实际对象和证据保持完整，`acceptance` 可省略或只更新实际涉及的层，`report.change/verification/todo` 各写一两句，关闭独立 Reviewer 时另在 `report.standards/spec` 记录自检。调用 `prepare_delivery` 后自动生成以具体改动、成果文件和必要待办为主体的结果卡片与验收矩阵，验证及证据默认折叠；报告不写交付状态行，不复制需求表、平台明细、执行过程或同构/克隆清单，简单任务正文约200字。真实数据清空等风险在待办保留一句提醒，详细步骤留 JSON/evidence。`report.change` 写明本轮入口和行为变化，分析任务直接写关键结论；用户成果通过 `report.deliverables=[{"title":"数据来源说明","path":"evidence/数据来源说明.md"}]` 列出实际文件。页面优先展示改动和可点击成果，验证统一在下方折叠区查看；历史任务自动识别需求证据已引用的 Markdown 说明文档，不回写历史文件。旧长报告首次转换时原样归档到 evidence，历史已完成任务不自动重写。旧 JSON 缺少 report 时可继续校验并从现有字段生成摘要。
 
-六层证据引用已有结果，不为矩阵额外扩测；无需手动读回 JSON 逐字段检查，通过且内容未变不重复调用。报告全文由程序维护，内容变化只更新 JSON；工作台收尾补入本轮、当前行为版本的 Standards/Spec，并将同一结果卡片用于任务摘要，避免状态重复维护。最终回复只给必要待办和工作包位置。普通变更按需使用，不增加三件套强制要求。命令行也可调用同一入口：
+矩阵只引用已有证据，缺失的报告和矩阵由系统生成；说明缺项保留提示，不为矩阵额外扩测；无需手动读回 JSON 逐字段检查，通过且内容未变不重复调用。报告全文由程序维护，内容变化只更新 JSON；工作台收尾补入本轮、当前行为版本的 Standards/Spec，并将同一结果卡片用于任务摘要，避免状态重复维护。最终回复只给必要待办和工作包位置。普通变更按需使用，不增加三件套强制要求。
+
+Agent 收尾优先一次调用 `prepare_delivery(updates=...)`：requirements 按预置 id、platform_changes 按 target、acceptance 按层 id 合并，runtime/report 按字段合并，未传内容保留，无需重写需求原文或整份 JSON。工具自动带入本轮当前行为版本的 `fuyun_verify` 记录到 `verification_records`、独立复核结论到 `reviewer`，并同步 runtime 验收层；业务覆盖和待办仍由 Agent 判断，局部检查不会自动提升业务状态。行为版本及真实失败取证仍在变更时及时登记。校验失败不写文件，修正后须重传本次更新；`check_only` 可预览更新但不保存，已完成任务只允许检查现有结果。
+
+命令行也可调用同一入口：
 
 ```bash
 python3 scripts/prepare_delivery.py <工作台任务ID> --check-only
@@ -53,7 +61,7 @@ python3 scripts/prepare_delivery.py <工作台任务ID>
 
 `--check-only` 只校验并预览卡片，不写工作包；已完成任务只允许只读检查。`runtime=pending` 在待办保留业务待验，不因报告生成或 Reviewer 完成而提升为通过。
 
-浮云任务使用 `fuyun_verify` 固定入口，规则见 `~/.pi/agent/references/fuyun-verification.md`。平台只读验证复用当前凭证与引擎查询白名单；`query` 预设检查命中、无匹配、清除条件及有样本的第二页，其他配置/排序使用 `cases` 断言。配置已有写后回读证据直接引用，业务写入继续走 `fuyun_execute` 原门禁。
+浮云任务使用 `fuyun_verify` 固定入口，规则见 `~/.pi/agent/references/fuyun-verification.md`。列表改动先传 `kind=platform,view_codes=[受影响viewCode]`，工具用业务账号做空条件第一页查询；`query` 与分页列表 `cases` 自动追加基础查询，并保留实际请求的上下文参数。500、业务错误或分页结构异常即失败，账号/连接不可用为pending，均停止后续请求并标记skipped。只按本次改动追加筛选 `query` 或排序等 `cases`；基础请求复用为筛选的清除条件检查。已有配置回读证据直接引用，业务写入继续走 `fuyun_execute` 原门禁。
 
 后端差异放项目根 `AGENTS.md` 的 `fuyun-verify` JSON块，执行器按目标选择固定JDK/仓库/模块及Gradle或javac路径；不在任务内反复切换构建方式。javac明确编译当前指定源码并运行JUnit，仅表示局部测试通过；固定依赖缺失或Gradle定义变化时停止。示例：
 
@@ -61,13 +69,15 @@ python3 scripts/prepare_delivery.py <工作台任务ID>
 python3 scripts/verify_fuyun.py --project-root /Users/gali/JobProjects/hcp --target backend --test com.dcjet.cs.erp.service.MainlandDeliverySingleLogisticsTest --output /tmp/hcp-verification
 ```
 
-结果保存当前任务 `evidence/`，工作台记录 `fuyun_verification` 事件与独立验证计时；测试、配置、真实运行时的范围分别保留，收尾JSON集中引用证据，不自动将局部验证提升为整任务业务通过。原 `verify_hcp.py` 命令兼容保留。
+结果保存当前任务 `evidence/`，工作台记录 `fuyun_verification` 事件与独立验证计时。当前运行的真实失败参与交付预检及执行收尾，同一请求及断言复验通过才清除；无关成功、较弱断言、pending或skipped不能覆盖已知失败。列表改动在 `platform_changes.code` 登记viewCode，交付时核对基础查询的行为版本及原生写入审计时间；首次因环境不可用而pending可保留业务待验，不能写成业务通过。测试、配置、真实运行时的范围分别保留，收尾JSON集中引用证据。原 `verify_hcp.py` 命令兼容保留。
 
-工作台启动 Pi 时会传入任务模式和工作包路径。Pi 只负责凭证、危险命令和 Fuyun 写入安全；队列、Git 基线、人工阻塞、人工复核及 Redmine 收尾以工作台为唯一事实源。探索任务若首次尝试写文件或写 Fuyun，工作台会要求升级为普通变更后再继续。
+验证断言中 `min` 仅比较数值，数组条数使用 `result.length min N`，数组非空使用 `{"path":"result","op":"non_empty","expected":true}`；类型错误会返回实际类型和修正提示。每次验证保存独立证据文件，工作台记录摘要及响应哈希。数组误用 `min N` 后，只有同一任务、运行轮次、行为版本及请求，响应除顶层 `timestamp` 外一致，全部其他断言保留并通过，才自动允许改成同阈值的 `.length min N`（N=1也可改为 `non_empty`）。原失败保留，追加 `fuyun_verification_correction` 审计，结果明细以 `superseded_by` 引用替代事件；预检只读。证据缺失或变化、历史记录无哈希、业务500、较弱检查及跨轮/版本均不适用自动纠错，业务待验状态也不会因此提升。
+
+工作台启动 Pi 时会传入任务模式和工作包路径。`workbench-gate.ts` 提供工作台任务的业务约束：任务模式、Reviewer 开关与次数、交付预检、原始需求和验收规则；`gali-workflow.ts` 强制执行通用安全：凭证保护、危险及外部命令确认、项目外文件写入确认、Fuyun 写入与回读门禁，并适配 Reviewer 输出协议。通用安全确认统一由全局扩展执行，同一操作只确认一次。队列、Git 基线、人工阻塞、人工复核及 Redmine 收尾以工作台为唯一事实源。探索任务若首次尝试写文件或写 Fuyun，工作台会要求升级为普通变更后再继续。
 
 ### 工作台 ↔ Pi 接口契约
 
-契约分布在两个代码库：仓库内 `extensions/workbench-gate.ts` + `extensions/workbench-gate-policy.mjs`（工作台派驻会话的门禁）与 Pi 全局 `~/.pi/agent/extensions/gali-workflow.ts`（执行安全门禁）。**双端共用的环境变量名、entry 类型、通知文本和文件名收敛在 `contracts/workbench-contract.json`（唯一事实源）**：本仓库的 Python 与扩展在运行时读取该文件（扩展经 `extensions/workbench-contract.mjs`，路径由 `GALI_CONTRACT_PATH` 注入）；gali-workflow.ts 仍是字面量硬编码，`tests/test_workbench_contract.py` 对其源码做逐字面量校验并反向禁止本仓库出现契约字面量。修改契约任何条目后必须跑该测试并同步 Pi 侧措辞。
+契约分布在两个代码库：仓库内 `extensions/workbench-gate.ts` 及其业务策略模块与 Pi 全局 `~/.pi/agent/extensions/gali-workflow.ts`（执行安全门禁）。**双端共用的环境变量名、entry 类型、通知文本、文件名和 Reviewer 结果格式收敛在 `contracts/workbench-contract.json`（唯一事实源）**：本仓库 Python 与扩展在运行时读取该文件，Pi 全局扩展通过 `GALI_CONTRACT_PATH` 读取同一文件。工作台扩展完成业务准入后才创建 Reviewer 运行记录，全局扩展补入输出格式、解析原始结果并回填运行状态，附加版本化 `WORKBENCH_REVIEW_RESULT=` JSON；工作台后端只校验该标准化结果并投影为任务事件。交付文件和验收矩阵由工作台服务端统一预检，工作台扩展调用 `check_only` 接口。全局扩展在工作台会话中不注入任务模式或复核次数规则；主 Agent 的业务提示由工作台扩展统一提供，子 Agent 只接收角色和任务所需规则。`tests/test_workbench_contract.py` 验证契约结构和两端接线，不复制 Reviewer 字段、枚举或文案作为第二份校验清单。
 
 启动方式：`pi rpc --session-id <id> --extension extensions/workbench-gate.ts --approve`，工作目录为项目根，并注入以下环境变量（设置方均为 `services/pi_workbench_service.py`）：
 
@@ -82,17 +92,18 @@ python3 scripts/verify_fuyun.py --project-root /Users/gali/JobProjects/hcp --tar
 | `GALI_REVIEW_OWNER` | `workbench` | 预留，当前无消费方 |
 | `GALI_WORKBENCH_API` | 本机工作台 API 地址 | `knowledge_*` 工具调用后端查询与审计 |
 | `GALI_WORK_RUN_ID` | 当前运行 ID | 关联知识查询、读取和采用事件 |
+| `GALI_CONTRACT_PATH` | `contracts/workbench-contract.json` 绝对路径 | Pi 扩展读取双端共享契约 |
 | `GALI_KNOWLEDGE_ACTOR` | 仅探查子进程设为 `scout` | workbench-gate 据此给知识事件打 actor 标记；主会话不设置（默认 main） |
 
 探索→变更升级握手：探索会话首次触发修改类操作时，workbench-gate 弹确认；用户同意后写入会话 entry `gali-workbench-mode/v1`（`{mode, changedAt}`，gali-workflow 优先于环境变量读取），发通知 `[workbench-mode] change`，并阻断当次操作提示重试。工作台监听到该通知即持久化 `item.mode=change`、创建工作包、补记 Git 复核基线。
 
-工作包约定：路径为 `<项目根>/work/RM-<工单号>-<标题>`（正式交付且有工单号）或 `WB-<任务ID>-<标题>`；探索任务不建包。包内 `evidence/` 是 Fuyun 快照、回滚参考与审计文件的固定落点。正式交付只保留 `完成报告.md`、`任务结果.json`、`验收矩阵.md` 三个顶层文件；报告从 JSON 生成，只含改动、验证、必要待办和证据入口。人工清单只列本次需求的必要缺口，不默认扩大到全地区/全角色回归。旧工作包中的开发切片/验证记录/复核记录仍兼容读取，新任务不再创建。独立 Reviewer 按任务开关执行；发生过 Fuyun 写入时保留审计标记。
+工作包约定：路径为 `<项目根>/work/RM-<工单号>-<标题>`（正式交付且有工单号）或 `WB-<任务ID>-<标题>`；探索任务不建包。包内 `evidence/` 是 Fuyun 快照、回滚参考与审计文件的固定落点。正式交付只保留 `完成报告.md`、`任务结果.json`、`验收矩阵.md` 三个顶层文件；报告从 JSON 生成，只含改动、验证、必要待办和证据入口。人工清单只列本次需求的必要缺口，不默认扩大到全地区/全角色回归。旧工作包中的开发切片/验证记录/复核记录仍兼容读取，新任务不再创建。独立 Reviewer 按任务开关执行；修复阻断后只复核修复点，不设成功复核次数上限；执行失败两次后由主 Agent 自检，保留独立复核未完成状态继续收尾，无需追加次数。仅定位验收单据的分页查询标记 `purpose=sample_lookup`，成功但零记录自动待验，不停止其他独立检查；真实功能失败仍须修复。只在业务口径、授权范围、不可逆操作或无法自行查得的必要信息上请求用户决策。发生过 Fuyun 写入时保留审计标记。
 
 普通变更和正式交付还会预置 `任务结果.json`：按原需求编号保存入口、实际对象、改动、验证状态和证据，驳回反馈追加为新条目。Agent 保留系统预置的 `id`、`requirement`，补齐 `entry`、`target`、`change` 后标记 `covered`；不适用时说明依据。reviewer 前置检查会拦截未覆盖条目；任务收尾及刷新报告时校验任务身份和需求完整性，将结果写入任务事件。校验不通过会显示问题并保留人工复核入口。
 
 `platform_changes` 按 `target=类型:ID` 跨轮合并，记录名称、版本、改动、`applied/reverted` 和本工作包 `evidence/` 内的审计文件，平台卡片优先展示入库对象，旧任务兼容 Markdown 摘要。`runtime` 独立记录开发环境业务验证状态与方式；配置回读、离线测试不能填业务通过，尚未实跑显示“待开发环境业务验证（不阻塞）”。`pending`/有依据的 `n/a` 只产生软提醒，不阻塞复核、任务完成或收尾；真实功能失败仍需按 Spec 处理。服务端校验的是记录完整性与证据文件存在性，业务事实仍需 Agent 和人工复核。
 
-reviewer 的超时、失败与有效复核分别记录。有效复核须返回固定契约：`STANDARDS_STATUS=pass|block`、`SPEC_STATUS=pass|block`、`RUNTIME_STATUS=passed|pending|failed|n/a`、`BLOCKERS=...`、`REVIEW_STATUS=completed`；完成标记表示检查结束，仍可包含阻断项。`runtime=pending/n/a` 不得单独驳回任务，真实功能失败、需求遗漏和证据契约错误仍按阻断项处理。超时或失败不占两次有效复核额度，最多允许一次失败恢复；超时会提示主 Agent 缩小上下文重试，会话恢复时悬挂尝试记为失败。失败输出保留阶段结论，修复复核聚焦阻断项和受影响链路。Pi 全局扩展或 reviewer 定义更新后，新进程加载新配置，已有会话须重新加载。
+reviewer 的超时、失败与有效复核分别记录。有效复核须返回固定契约：`STANDARDS_STATUS=pass|block`、`SPEC_STATUS=pass|block`、`RUNTIME_STATUS=passed|pending|failed|n/a`、`BLOCKERS=...`、`REVIEW_STATUS=completed`；完成标记表示检查结束，仍可包含阻断项。`runtime=pending/n/a` 不得单独驳回任务，真实功能失败、需求遗漏和证据契约错误仍按阻断项处理。超时或失败不占成功复核额度，最多允许两次失败/中断恢复；累计两次后停止继续并转人工。超时会提示主 Agent 缩小上下文重试，会话恢复时悬挂尝试记为失败。失败输出保留阶段结论，修复复核聚焦阻断项和受影响链路。Pi 全局扩展或 reviewer 定义更新后，新进程加载新配置，已有会话须重新加载。
 
 工作台配置位于 `config.yaml`：
 
@@ -100,8 +111,6 @@ reviewer 的超时、失败与有效复核分别记录。有效复核须返回�
 workbench:
   enabled: true
   pi_bin: pi
-  rclaude_bin: /path/to/rclaude
-  review_escalation_executor: codex # codex / rclaude
   poll_seconds: 2
   redmine_mcp_command: /path/to/run-redmine-mcp.zsh
   codex_escalation_enabled: true
@@ -109,15 +118,10 @@ workbench:
   codex_bin: /path/to/codex
   codex_node_bin: /path/to/node/bin
   codex_escalation_timeout_seconds: 900
+  execution_escalation_enabled: true # 控制是否产生新的主执行升级，既有升级目标继续沿用
+  execution_escalation_provider: dces-gpt
+  execution_escalation_model: gpt-6-astra
 ```
-
-### rClaude 只读排查
-
-创建任务时选择“探索排查”和“rClaude（远端只读排查）”。工作台通过 `rclaude --workbench` 把任务文本送到 launchpad 的 Claude Code，记录完成报告后直接归档。
-
-该执行器没有 Pi RPC 事件、补充信息、会话续接或写入门禁；只读要求由任务提示约定，不是远端强制拦截。普通变更和正式交付继续使用 Pi。
-
-首次人工复核驳回后的并行只读诊断执行器由 `workbench.review_escalation_executor` 全局决定。`codex` 使用 CLI 的只读沙箱；`rclaude` 使用远端单次诊断，只有提示词只读约束。诊断不会阻塞 Pi 修复：Pi 仍在运行时直接接收诊断对碰请求；Pi 已待复核时诊断结论留作下一次驳回的备用上下文。
 
 Redmine 凭证由 MCP 服务管理，不保存在工作台数据库中。
 
@@ -132,6 +136,12 @@ Redmine 凭证由 MCP 服务管理，不保存在工作台数据库中。
 ```
 
 管理读写继续使用默认账号；Pi 仅在改后业务验证时选择业务账号。凭证只由 `fuyun_*` 工具内部消费，不进入模型上下文。
+
+基础对象创建使用 `fuyun_schema`（`table/er/unique`），调用规则见 [extensions/fuyun-schema.md](extensions/fuyun-schema.md)。默认预演，执行后核对完整元数据和物理结构；唯一约束仅限当前工作包由该工具创建且仍为空的 PostgreSQL 业务表，执行前展示 DDL 确认，凭证在工具内部消费。生成的 Liquibase 脚本需纳入项目变更集。Pi 全局扩展注册此入口，已有运行中的 Pi 进程需重新启动任务进程后加载。
+
+原生表单保存校验使用 `fuyun_create(target_type=formCheck)`，固定走 `actAppFormCheck/add?formKey=...`，只允许单条 `checkType=2` 只读 SQL；工具创建前用 `queryAll` 查重，创建后按 `formKey/checkSql/checkOperator/expectedValue` 回读。
+
+实体注册后以原ID查询表头与全部列，不使用表名缓存判断成功。部分注册中断先用原报文 `recover=true` 只读核查；确认为“已注册待建表”后使用 `resume=true` 仅对原ID续建物理表。曾发起物理建表的未知结果不会重试，详见上述恢复规则。
 
 ### Fuyun 批量写入
 
@@ -159,6 +169,14 @@ manifest 最小格式：
 `kind=create` 可用于受控创建端点，需额外提供 `target_type`、`create_endpoint` 和含 `{id}` 的 `readback_endpoint`。批量工具不会并行写入，也不会跳过写后回读。
 
 首次安装或升级依赖执行 `scripts/bootstrap.sh`；日常 launchd 启动只加载已固定的 `.venv`，不会联网安装依赖。
+
+工作台 Node 固定为 `.nvmrc` 中的 `22.19.0`。首次准备环境时在工作台目录执行 `nvm install`；启动脚本通过 `scripts/node-env.sh` 优先使用该版本，缺失或版本不符时停止启动。此设置仅作用于工作台进程及其子进程，不修改系统默认 Node；业务项目仍按自身配置选择构建版本。
+
+### 人工处置不可用的验证样本
+
+维护人员可运行 `.venv/bin/python scripts/mark_sample_unavailable.py --help` 登记 `sample_unavailable`。需指定原验证事件/检查、之后同请求确认零条结果的事件/检查、当前运行、已有明确批准回复的 blocker、处置原因和工作包内人工验收步骤路径。默认预演，核对后加 `--apply` 写入处置事件。
+
+此入口仅支持成功只读列表请求返回零条、且原失败仅为空数组 `all_eq` 的样本定位，不处理 HTTP/业务错误、基础查询、竞态或实际数据不符。原失败及其证据不改写，结果 JSON 同时展示失败和人工处置；业务状态必须保持 `pending`，后续独立失败仍阻断。证据、人工回复或验收步骤发生变化后需重新处置。更新服务代码后需重启后端生效。
 
 ## Telegram 命令控制
 
@@ -679,7 +697,7 @@ rm ~/Library/LaunchAgents/com.agent.monitor.plist
 ## 测试
 
 ```bash
-pytest
+bash -c 'source scripts/node-env.sh && .venv/bin/pytest -q && node --test tests/*.test.mjs'
 ```
 
 核心测试范围：

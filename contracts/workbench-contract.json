@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "工作台 ↔ Pi 双端硬编码契约的唯一事实源。消费方：本仓库 services/*.py 与 extensions/workbench-gate.ts（运行时读取本文件），以及 Pi 全局扩展 ~/.pi/agent/extensions/gali-workflow.ts（字面量硬编码）。修改任何条目后必须运行 tests/test_workbench_contract.py 校验双端一致。",
+  "description": "工作台 ↔ Pi 双端契约的唯一事实源。消费方：本仓库 services/*.py 与 extensions/workbench-gate.ts，以及 Pi 全局扩展 ~/.pi/agent/extensions/gali-workflow.ts。修改任何条目后必须运行 tests/test_workbench_contract.py 校验双端一致。",
   "env": {
     "workbench_flag": "GALI_WORKBENCH",
     "work_item_id": "GALI_WORK_ITEM_ID",
@@ -11,14 +11,17 @@
     "review_owner": "GALI_REVIEW_OWNER",
     "workbench_api": "GALI_WORKBENCH_API",
     "work_run_id": "GALI_WORK_RUN_ID",
+    "contract_path": "GALI_CONTRACT_PATH",
     "knowledge_actor": "GALI_KNOWLEDGE_ACTOR",
     "reviewer_enabled": "GALI_REVIEWER_ENABLED"
   },
   "reserved_env_keys": ["review_owner"],
-  "gate_env_keys": ["workbench_api", "work_run_id", "knowledge_actor", "reviewer_enabled"],
+  "gate_env_keys": ["knowledge_actor", "reviewer_enabled"],
   "modes": ["investigate", "change", "delivery"],
   "session_entries": {
-    "workbench_mode": "gali-workbench-mode/v1"
+    "workbench_mode": "gali-workbench-mode/v1",
+    "reviewer_run": "gali-reviewer-run/v1",
+    "fuyun_pending": "gali-fuyun-pending/v1"
   },
   "notifications": {
     "mode_change": "[workbench-mode] change",
@@ -42,5 +45,20 @@
     "delivery_files": ["完成报告.md"]
   },
   "fuyun_audit_markers": ["FUYUN_TARGET", "FUYUN_SNAPSHOT", "FUYUN_ROLLBACK", "FUYUN_VERIFY_TARGET"],
-  "review_scope_prefix": "WB-"
+  "review_scope_prefix": "WB-",
+  "reviewer_result": {
+    "version": 1,
+    "marker": "WORKBENCH_REVIEW_RESULT=",
+    "outcomes": ["completed", "timeout", "failed"],
+    "required_fields": ["standards_status", "spec_status", "runtime_status", "blockers", "review_status"],
+    "completion_field": "review_status",
+    "completion_value": "completed",
+    "fields": {
+      "standards_status": {"line": "STANDARDS_STATUS", "values": ["pass", "block"]},
+      "spec_status": {"line": "SPEC_STATUS", "values": ["pass", "block"]},
+      "runtime_status": {"line": "RUNTIME_STATUS", "values": ["passed", "pending", "failed", "n/a"]},
+      "blockers": {"line": "BLOCKERS", "values": null},
+      "review_status": {"line": "REVIEW_STATUS", "values": ["completed", "incomplete"]}
+    }
+  }
 }

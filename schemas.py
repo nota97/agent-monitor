@@ -18,6 +18,7 @@ class AgentStatus(BaseModel):
 class DeliveryPrepareRequest(BaseModel):
     run_id: str | None = None
     check_only: bool = False
+    updates: dict = Field(default_factory=dict)
 
 
 class SystemStatus(BaseModel):
@@ -103,7 +104,7 @@ class WorkItemCreate(BaseModel):
     project_id: int
     redmine_issue_id: int | None = Field(default=None, ge=1)
     mode: Literal["investigate", "change", "delivery"] | None = None
-    executor: Literal["pi", "rclaude"] = "pi"
+    executor: Literal["pi"] = "pi"
     reviewer_enabled: bool = True
     title: str | None = Field(default=None, max_length=300)
     description: str = Field(default="", max_length=20000)
@@ -177,6 +178,8 @@ class ReviewImage(BaseModel):
 class ReviewReject(BaseModel):
     feedback: str = Field(min_length=1, max_length=20000)
     images: list[ReviewImage] = Field(default_factory=list, max_length=5)
+    rejection_kind: Literal["failure", "adjustment", "rollback"] = "failure"
+    same_issue: bool = True
 
 
 class ReviewApprove(BaseModel):

@@ -16,13 +16,14 @@ from sqlalchemy import desc, update
 
 from contracts import CONTRACT, CONTRACT_PATH
 from database.session import SessionLocal
-from services.task_result_service import RESULT_FILE, record_task_result
+from services.task_result_service import RESULT_FILE, record_task_result, task_result_summary
 from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
-from services.codex_scout_service import review_escalation_label, run_review_escalation as run_codex_escalation_diagnosis
+from services.codex_scout_service import run_review_escalation as run_codex_escalation_diagnosis
+from services.fuyun_verification_service import record_race_requirements, record_verification
 from services.knowledge_capture_service import CAPTURE_RESULT_PREFIX, raw_material_paths, verify_capture_result
-from services.timing_service import delivery_call, tool_outcome
-from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, archive_stale_work_packages, backfill_acceptance_matrix, build_rclaude_prompt, build_task_prompt, ensure_work_package, finish_git_delivery, new_id, pending_git_delivery, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
+from services.timing_service import delivery_call, delivery_files_state, tool_outcome
+from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, archive_stale_work_packages, backfill_acceptance_matrix, build_task_prompt, ensure_work_package, execution_escalation, finish_git_delivery, new_id, pending_git_delivery, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
 from settings import BASE_DIR, get_settings
 from services.workbench_service import latest_review_escalation_context, pending_review_diagnosis
 
@@ -51,13 +52,6 @@ _GATEWAY_FAILURE_MARKERS = (
 )
 _WORKBENCH_MODE_CHANGE_NOTIFICATION = CONTRACT["notifications"]["mode_change"]
 _TEST_DIRECTORIES = {"test", "tests", "__tests__"}
-_REVIEWER_STATUS_RE = {
-    "standards_status": re.compile(r"^STANDARDS_STATUS=\s*(pass|block)\s*$", re.MULTILINE),
-    "spec_status": re.compile(r"^SPEC_STATUS=\s*(pass|block)\s*$", re.MULTILINE),
-    "runtime_status": re.compile(r"^RUNTIME_STATUS=\s*(passed|pending|failed|n/a)\s*$", re.MULTILINE),
-    "review_status": re.compile(r"^REVIEW_STATUS=\s*(completed|incomplete)\s*$", re.MULTILINE),
-}
-_REVIEWER_BLOCKERS_RE = re.compile(r"^BLOCKERS=(.*)$", re.MULTILINE)
 
 
 def now() -> datetime:
@@ -68,21 +62,12 @@ def _pi_executable() -> str:
     configured = get_settings().workbench.pi_bin
     if Path(configured).expanduser().exists():
         return str(Path(configured).expanduser())
-    path = os.pathsep.join(
-        [
-            os.environ.get("PATH", ""),
-            str(Path.home() / ".local" / "bin"),
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-        ]
-    )
-    return shutil.which(configured, path=path) or configured
-
-
-def _rclaude_executable() -> str:
-    configured = get_settings().workbench.rclaude_bin
-    if Path(configured).expanduser().exists():
-        return str(Path(configured).expanduser())
+    # `~/.local/bin/pi` 注入内部网关 CA；工作台的 Node 目录在 PATH 前面时，
+    # 不能让同名的真实 CLI 绕过这个包装脚本。
+    if configured == "pi":
+        wrapper = Path.home() / ".local" / "bin" / "pi"
+        if wrapper.is_file():
+            return str(wrapper)
     path = os.pathsep.join(
         [
             os.environ.get("PATH", ""),
@@ -177,6 +162,15 @@ def _git_read_environment() -> dict[str, str]:
     return environment
 
 
+def _pi_environment() -> dict[str, str]:
+    environment = _git_read_environment()
+    if not environment.get("NODE_EXTRA_CA_CERTS"):
+        ca_path = Path.home() / ".config" / "opencode" / "bifrost-ca.crt"
+        if ca_path.is_file():
+            environment["NODE_EXTRA_CA_CERTS"] = str(ca_path)
+    return environment
+
+
 def _git_output(repo_path: str, args: list[str], limit: int = 60000) -> str:
     try:
         result = subprocess.run(
@@ -264,15 +258,38 @@ def _is_unit_test_file(path: str) -> bool:
     )
 
 
-def _reviewer_contract(text: str) -> dict:
-    contract = {
-        key: (match.group(1).lower() if (match := pattern.search(text)) else None)
-        for key, pattern in _REVIEWER_STATUS_RE.items()
-    }
-    blockers = _REVIEWER_BLOCKERS_RE.search(text)
-    contract["blockers"] = blockers.group(1).strip() if blockers else None
-    contract["valid"] = all(contract[key] for key in _REVIEWER_STATUS_RE) and contract["blockers"] is not None
-    return contract
+def _reviewer_contract(text: str) -> dict | None:
+    spec = CONTRACT["reviewer_result"]
+    matches = [line[len(spec["marker"]):] for line in text.splitlines() if line.startswith(spec["marker"])]
+    if not matches:
+        return None
+    try:
+        payload = json.loads(matches[-1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != spec["version"]:
+        return None
+    outcome = payload.get("outcome")
+    fields = payload.get("fields")
+    if outcome not in spec["outcomes"] or not isinstance(fields, dict):
+        return None
+    normalized = {}
+    for name, rule in spec["fields"].items():
+        value = fields.get(name)
+        if value is None:
+            normalized[name] = None
+            continue
+        if not isinstance(value, str):
+            return None
+        allowed = rule["values"]
+        if allowed is not None and value not in allowed:
+            return None
+        normalized[name] = value.strip() if name == "blockers" else value
+    valid = all(normalized.get(name) is not None for name in spec["required_fields"])
+    valid = valid and normalized.get(spec["completion_field"]) == spec["completion_value"]
+    if payload.get("valid") is not valid:
+        return None
+    return {"outcome": outcome, **normalized, "valid": valid}
 
 
 def capture_review_baseline(project_path: str) -> dict:
@@ -499,7 +516,7 @@ def capture_knowledge(item_id: str) -> None:
             text=True,
             timeout=600,
             check=False,
-            env=_git_read_environment(),
+            env=_pi_environment(),
         )
         stdout_text = (result.stdout or "").strip()
         if not stdout_text and result.returncode:
@@ -548,7 +565,7 @@ class PiRuntime:
         self.work_package_path = work_package_path
         self.work_package_candidate = work_package_candidate
         self.process: subprocess.Popen[str] | None = None
-        self.write_lock = threading.Lock()
+        self.write_lock = threading.RLock()
         self.final_text = ""
         self.last_error = ""
         self.gateway_failures: list[str] = []
@@ -561,6 +578,15 @@ class PiRuntime:
         self.reviewer_calls: set[str] = set()
         self.reviewer_revisions: dict[str, int] = {}
         self.tool_timings: dict[str, dict] = {}
+        self.delivery_states: dict[str, tuple] = {}
+        self.execution_profile: dict = {}
+        self.profile_verified = False
+        self.profile_timer: threading.Timer | None = None
+        self.profile_thinking_level = "xhigh"
+        self.pending_profile_prompts: list[dict] = []
+        self.pending_diagnosis_event_id: int | None = None
+        self.diagnosis_lock = threading.Lock()
+        self.diagnosis_requests: dict[str, dict] = {}
 
     def start(self) -> None:
         command = [
@@ -575,7 +601,7 @@ class PiRuntime:
             str(BASE_DIR / "extensions" / "workbench-gate.ts"),
             "--approve",
         ]
-        environment = os.environ.copy()
+        environment = _pi_environment()
         environment.update(
             {
                 _CONTRACT_ENV["workbench_flag"]: "1",
@@ -584,7 +610,7 @@ class PiRuntime:
                 _CONTRACT_ENV["reviewer_enabled"]: "1" if self.reviewer_enabled else "0",
                 _CONTRACT_ENV["project_root"]: self.project.repo_path,
                 _CONTRACT_ENV["review_owner"]: "workbench",
-                "GALI_CONTRACT_PATH": str(CONTRACT_PATH),
+                _CONTRACT_ENV["contract_path"]: str(CONTRACT_PATH),
                 _CONTRACT_ENV["workbench_api"]: f"http://{get_settings().app.host}:{get_settings().app.port}",
                 _CONTRACT_ENV["work_run_id"]: self.run_id,
                 "GIT_OPTIONAL_LOCKS": "0",
@@ -609,16 +635,154 @@ class PiRuntime:
             start_new_session=True,
             env=environment,
         )
+        if self.execution_profile:
+            self.pending_profile_prompts.append({"id": "task-prompt", "type": "prompt", "message": self.prompt})
+            self.profile_timer = threading.Timer(30, self._profile_failed, args=("Pi 模型配置回读超时，任务尚未发送",))
+            self.profile_timer.daemon = True
+            self.profile_timer.start()
         threading.Thread(target=self._read_stdout, name=f"pi-out-{self.item_id}", daemon=True).start()
         threading.Thread(target=self._read_stderr, name=f"pi-err-{self.item_id}", daemon=True).start()
-        self.send({"id": "task-prompt", "type": "prompt", "message": self.prompt})
+        if self.execution_profile:
+            self.send({"id": "execution-profile-current", "type": "get_state"})
+        else:
+            self.send({"id": "task-prompt", "type": "prompt", "message": self.prompt})
 
     def send(self, payload: dict) -> None:
         if self.process is None or self.process.stdin is None or self.process.poll() is not None:
             raise RuntimeError("Pi 会话当前不在线")
         with self.write_lock:
+            if self.execution_profile and not self.profile_verified and payload.get("type") == "prompt":
+                self.pending_profile_prompts.append(payload)
+                return
+            request_id = payload.get("id")
+            with self.diagnosis_lock:
+                if request_id == "task-prompt" and self.pending_diagnosis_event_id is not None:
+                    self.diagnosis_requests.setdefault(request_id, {
+                        "diagnosis_event_id": self.pending_diagnosis_event_id, "message": payload["message"],
+                    })
+                request = self.diagnosis_requests.get(request_id)
+                if request is not None:
+                    timer = threading.Timer(30, self._diagnosis_timeout, args=(request_id,))
+                    timer.daemon = True
+                    request["timer"] = timer
+                    timer.start()
             self.process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.process.stdin.flush()
+
+    def send_diagnosis(self, diagnosis_event_id: int, message: str) -> None:
+        request_id = f"diagnosis-{uuid4().hex}"
+        with self.diagnosis_lock:
+            self.diagnosis_requests[request_id] = {"diagnosis_event_id": diagnosis_event_id, "message": message}
+        try:
+            self.send({"id": request_id, "type": "prompt", "message": message, "streamingBehavior": "steer"})
+        except (RuntimeError, OSError):
+            with self.diagnosis_lock:
+                request = self.diagnosis_requests.pop(request_id, None)
+                if request and request.get("timer"):
+                    request["timer"].cancel()
+            raise
+
+    def _diagnosis_payload(self, request_id: str, request: dict) -> dict:
+        return {"diagnosis_event_id": request["diagnosis_event_id"], "request_id": request_id,
+                "session_id": self.session_id, "run_id": self.run_id}
+
+    def _diagnosis_timeout(self, request_id: str) -> None:
+        with self.diagnosis_lock:
+            request = self.diagnosis_requests.get(request_id)
+            if self.settled or request is None or request.get("accepted") or request.get("timer") is None:
+                return
+            request["timer"] = None
+        self._event("codex_escalation_queued", "诊断投递回执超时，保留待投递，后续执行时重试",
+                    self._diagnosis_payload(request_id, request))
+
+    def _diagnosis_response(self, event: dict) -> None:
+        request_id = event.get("id")
+        with self.diagnosis_lock:
+            request = self.diagnosis_requests.get(request_id)
+            if request is None or request.get("accepted"):
+                return
+            if request.get("timer"):
+                request["timer"].cancel()
+                request["timer"] = None
+            disposition = (event.get("data") or {}).get("disposition")
+            accepted = event.get("success") is True and disposition != "handled"
+            if accepted:
+                request["accepted"] = True
+            else:
+                self.diagnosis_requests.pop(request_id)
+        payload = self._diagnosis_payload(request_id, request)
+        if accepted:
+            self._event("codex_escalation_accepted", "Pi 已接收诊断，等待进入会话", {**payload, "disposition": disposition})
+        else:
+            self._event("codex_escalation_queued", "诊断未进入会话，保留待投递，后续执行时重试", {
+                **payload, "error": event.get("error") or f"Pi prompt disposition={disposition}",
+            })
+
+    def _diagnosis_consumed(self, message: dict) -> None:
+        if message.get("role") != "user":
+            return
+        content = message.get("content", "")
+        text = content if isinstance(content, str) else "".join(p.get("text", "") for p in content if p.get("type") == "text")
+        with self.diagnosis_lock:
+            matches = [(key, request) for key, request in self.diagnosis_requests.items() if request["message"] == text]
+            for key, request in matches:
+                self.diagnosis_requests.pop(key)
+                if request.get("timer"):
+                    request["timer"].cancel()
+        for key, request in matches:
+            self._event("codex_escalation_delivered", "诊断已进入当前 Pi 会话", {
+                **self._diagnosis_payload(key, request), "confirmed_by": "message_start",
+            })
+
+    def _profile_failed(self, error: str) -> None:
+        if self.settled or self.profile_verified:
+            return
+        self.pending_profile_prompts.clear()
+        self._fail(error)
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+
+    def _profile_response(self, event: dict) -> None:
+        if event.get("success") is not True:
+            self._profile_failed("Pi 执行升级失败，任务尚未发送：" + str(event.get("error") or "配置命令失败"))
+            return
+        request_id = event["id"]
+        data = event.get("data") or {}
+        if request_id == "execution-profile-current":
+            model = data.get("model") or {}
+            if self.execution_profile.get("model") and (
+                    model.get("id") != self.execution_profile["model"]
+                    or model.get("provider") != self.execution_profile["provider"]):
+                self.send({"id": "execution-profile-model", "type": "set_model",
+                           "provider": self.execution_profile["provider"], "modelId": self.execution_profile["model"]})
+                return
+            # 首次升级只提高思考等级；保留会话已使用的更高档位。
+            if data.get("thinkingLevel") in {"max", "ultra"}:
+                self.profile_thinking_level = data["thinkingLevel"]
+            self.execution_profile = {**self.execution_profile, "provider": model.get("provider"), "model": model.get("id")}
+        if request_id in {"execution-profile-current", "execution-profile-model"}:
+            self.send({"id": "execution-profile-thinking", "type": "set_thinking_level", "level": self.profile_thinking_level})
+        elif request_id == "execution-profile-thinking":
+            self.send({"id": "execution-profile-verified", "type": "get_state"})
+        elif request_id == "execution-profile-verified":
+            model = data.get("model") or {}
+            if (not model.get("id") or model.get("id") != self.execution_profile.get("model")
+                    or model.get("provider") != self.execution_profile.get("provider")
+                    or data.get("thinkingLevel") != self.profile_thinking_level):
+                self._profile_failed("Pi 执行升级未生效：实际模型或思考等级与目标不一致，任务尚未发送")
+                return
+            if self.profile_timer:
+                self.profile_timer.cancel()
+            self._event("execution_profile_verified", f"主执行已确认：{model['provider']}/{model['id']} / {data['thinkingLevel']}", {
+                "run_id": self.run_id, "session_id": self.session_id, "level": self.execution_profile["level"],
+                "provider": model["provider"], "model": model["id"], "thinking_level": data["thinkingLevel"],
+            })
+            with self.write_lock:
+                self.profile_verified = True
+                queued = self.pending_profile_prompts
+                self.pending_profile_prompts = []
+                for payload in queued:
+                    self.send(payload)
 
     def respond(self, blocker: Blocker, approved: bool, value: str | None) -> None:
         response = {"type": "extension_ui_response", "id": blocker.request_id}
@@ -634,6 +798,8 @@ class PiRuntime:
         self.send({"id": f"reload-{uuid4().hex}", "type": "prompt", "message": "/workbench-reload"})
 
     def stop_for_restart(self) -> None:
+        if self.profile_timer:
+            self.profile_timer.cancel()
         self.settled = True
         try:
             self.send({"type": "abort"})
@@ -664,6 +830,8 @@ class PiRuntime:
             self.process.terminate()
 
     def shutdown(self) -> None:
+        if self.profile_timer:
+            self.profile_timer.cancel()
         self.settled = True
         db = SessionLocal()
         try:
@@ -698,6 +866,10 @@ class PiRuntime:
                 if self.settled:
                     break
         finally:
+            with self.diagnosis_lock:
+                for request in self.diagnosis_requests.values():
+                    if request.get("timer"):
+                        request["timer"].cancel()
             if not self.settled:
                 code = self.process.poll()
                 self._fail(self.last_error or f"Pi 进程意外退出: {code}")
@@ -711,6 +883,16 @@ class PiRuntime:
 
     def _handle_event(self, event: dict) -> None:
         event_type = event.get("type")
+        if event_type == "response" and str(event.get("id", "")).startswith("execution-profile-"):
+            if not self.profile_verified and not self.settled:
+                self._profile_response(event)
+            return
+        if event_type == "response":
+            self._diagnosis_response(event)
+            return
+        if event_type == "message_start":
+            self._diagnosis_consumed(event.get("message") or {})
+            return
         if event_type == "extension_ui_request":
             method = str(event.get("method") or "")
             if method in {"select", "confirm", "input", "editor"}:
@@ -751,11 +933,17 @@ class PiRuntime:
             args = event.get("args") or {}
             requests = [args, *args.get("tasks", []), *args.get("chain", [])]
             call_id = str(event.get("toolCallId") or "")
-            timing = {"run_id": self.run_id, "tool_call_id": call_id, "tool": tool_name,
+            timing = {"run_id": self.run_id, "tool_call_id": call_id, "tool": tool_name, "timing_version": 2,
                       "roles": [str(r["agent"]) for r in requests if r.get("agent")],
                       "phase": "delivery" if delivery_call(tool_name, args) else None,
                       "started_at": now().isoformat()}
+            if tool_name == "fuyun_verify" and self.work_package_path:
+                try:
+                    timing["behavior_revision"] = json.loads((Path(self.work_package_path) / RESULT_FILE).read_text(encoding="utf-8")).get("behavior_revision", 1)
+                except (OSError, ValueError):
+                    pass
             self.tool_timings[call_id] = timing
+            self.delivery_states[call_id] = delivery_files_state(self.work_package_path)
             self._event("tool", f"正在执行 {tool_name}", timing)
             if tool_name == "subagent" and any(request.get("agent") == "reviewer" for request in requests):
                 call_id = str(event.get("toolCallId") or "")
@@ -770,7 +958,10 @@ class PiRuntime:
         if event_type == "tool_execution_end":
             call_id = str(event.get("toolCallId") or "")
             timing = self.tool_timings.pop(call_id, None)
+            before = self.delivery_states.pop(call_id, ())
             if timing:
+                if before and before != delivery_files_state(self.work_package_path):
+                    timing["phase"] = "delivery"
                 ended = now()
                 result = event.get("result") or {}
                 self._event("tool_finished", f"{timing['tool']} 执行结束", {
@@ -783,8 +974,20 @@ class PiRuntime:
                 if isinstance(verification, dict):
                     self._event("fuyun_verification", "已记录浮云定向验证结果", {
                         "run_id": self.run_id,
-                        **{key: verification.get(key) for key in ("kind", "status", "runtime", "duration_ms", "summary_path", "target", "scope")},
+                        **{key: verification.get(key) for key in ("kind", "status", "runtime", "duration_ms", "completed_at", "summary_path", "target", "scope")},
+                        "behavior_revision": timing.get("behavior_revision", 1),
+                        "checks": [{key: check.get(key) for key in (
+                            "check_id", "request_id", "name", "scope", "status", "phase", "view_code", "http_status", "requirement_id",
+                            "purpose", "reason_code", "reason",
+                        )} for check in verification.get("checks", [])],
                     })
+                    for race_case in verification.get("race", []):
+                        if not isinstance(race_case, dict) or race_case.get("status") not in {"passed", "failed"}:
+                            continue
+                        self._event("race_reproduction_passed" if race_case["status"] == "passed" else "race_reproduction_failed",
+                                    "浮云竞态复现" + ("通过" if race_case["status"] == "passed" else "未通过"), {
+                                        "run_id": self.run_id, "behavior_revision": timing.get("behavior_revision", 1), **race_case,
+                                    })
             if call_id not in self.reviewer_calls:
                 return
             self.reviewer_calls.discard(call_id)
@@ -797,18 +1000,27 @@ class PiRuntime:
                 content = messages[-1].get("content", []) if messages else []
                 text = "\n".join(filter(None, [reviewer.get("errorMessage"), reviewer.get("stderr"), *[part.get("text", "") for part in content if part.get("type") == "text"]]))
                 failed = reviewer.get("exitCode") != 0 or reviewer.get("stopReason") in {"error", "aborted"}
-            contract = _reviewer_contract(text)
-            if "门禁拦截" in text:
+            result_text = "\n".join(part.get("text", "") for part in result.get("content", []) if part.get("type") == "text")
+            contract = _reviewer_contract(result_text)
+            if contract:
+                status = contract["outcome"]
+            elif failed and reviewer is None:
                 status = "blocked"
-            elif re.search(r"timed out|timeout|超时", text, re.I) and failed:
-                status = "timeout"
-            elif failed or not contract["valid"] or contract["review_status"] != "completed":
-                status = "failed"
             else:
-                status = "completed"
+                status = "failed"
             labels = {"blocked": "被门禁拒绝", "timeout": "超时，未完成", "failed": "失败或结论不完整", "completed": "已返回结构化结论"}
             revision = self.reviewer_revisions.pop(call_id, None)
-            self._event(f"reviewer_{status}", f"独立复核{labels[status]}", {"run_id": self.run_id, "tool_call_id": call_id, "duration_ms": reviewer.get("durationMs", event.get("durationMs")) if reviewer else event.get("durationMs"), "summary": text[:4000], "status_source": "pi_tool_result_projection", **contract, **({"behavior_revision": revision} if revision is not None else {})})
+            details = {"run_id": self.run_id, "tool_call_id": call_id,
+                       "duration_ms": reviewer.get("durationMs", event.get("durationMs")) if reviewer else event.get("durationMs"),
+                       "summary": text[:4000], "status_source": "pi_normalized_result"}
+            if contract:
+                details.update({key: value for key, value in contract.items() if key != "outcome"})
+            else:
+                details.update({key: None for key in CONTRACT["reviewer_result"]["fields"]})
+                details["valid"] = False
+            if revision is not None:
+                details["behavior_revision"] = revision
+            self._event(f"reviewer_{status}", f"独立复核{labels[status]}", details)
             return
         if event_type == "message_end":
             message = event.get("message") or {}
@@ -816,7 +1028,8 @@ class PiRuntime:
                 ended = now()
                 duration = max(0, message["durationMs"])
                 self._event("model_response", "模型响应结束", {
-                    "run_id": self.run_id, "duration_ms": duration,
+                    "run_id": self.run_id, "duration_ms": duration, "timing_version": 2,
+                    "tool_call_ids": [p["id"] for p in message.get("content", []) if p.get("type") == "toolCall" and p.get("id")],
                     "phase": "delivery" if any(p.get("type") == "toolCall" and delivery_call(p.get("name", ""), p.get("arguments") or {}) for p in message.get("content", [])) else None,
                     "started_at": (ended - timedelta(milliseconds=duration)).isoformat(),
                     "ended_at": ended.isoformat(),
@@ -866,7 +1079,15 @@ class PiRuntime:
     def _event(self, kind: str, message: str, payload: dict | None = None) -> None:
         db = SessionLocal()
         try:
-            add_event(db, self.item_id, kind, message, payload)
+            if kind == "fuyun_verification":
+                record_verification(db, self.item_id, payload or {}, Path(self.work_package_path) if self.work_package_path else None)
+            else:
+                add_event(db, self.item_id, kind, message, payload)
+            if kind == "tool_finished" and (payload or {}).get("tool") in {"fuyun_write", "fuyun_batch_apply", "fuyun_verify", "fuyun_verify_pending"}:
+                try:
+                    record_race_requirements(db, self.item_id, Path(self.work_package_path) if self.work_package_path else None)
+                except (OSError, ValueError, KeyError, TypeError):
+                    add_event(db, self.item_id, "fuyun_race_registration_invalid", "浮云竞态风险登记不可读，请恢复任务证据", {})
             db.commit()
         finally:
             db.close()
@@ -1033,7 +1254,7 @@ class PiRuntime:
         package = work_package_path(item, self.project)
         report = package / _REPORT_FILE if package else None
         managed = bool(report and report.is_file() and "<!-- workbench:delivery:start -->" in report.read_text(encoding="utf-8"))
-        if payload.get("run_id") != run.id or not (payload.get("invalid_result") or (managed and payload.get("issues"))):
+        if payload.get("run_id") != run.id or not (payload.get("invalid_result") or payload.get("fuyun_verification_issues") or (managed and payload.get("issues"))):
             return True
         errors = "\n".join(payload.get("issues", []))
         db.commit()
@@ -1045,11 +1266,15 @@ class PiRuntime:
             "run_id": run.id, "attempt": self.result_repair_attempts, "issues": payload.get("issues", []),
         })
         db.commit()
+        instruction = (
+            "Fuyun 验证未通过。定位真实失败请求，取得支持修复的证据后实施，并用 fuyun_verify 重跑同一检查；"
+            "缺少必要基础查询时先补查询。账号或连接不可用时保留 pending、原因和人工步骤。"
+            if payload.get("fuyun_verification_issues") else
+            "交付结构校验未通过。仅修复返回的结构与引用问题，保留原始需求、真实证据、业务改动和验证状态；"
+            "修正后通过 prepare_delivery 重传本次更新。"
+        )
         self.send({"id": f"result-repair-{uuid4().hex}", "type": "prompt", "message": (
-            f"交付前结构化结果校验未通过，请修复当前工作包的 {RESULT_FILE}，再给出完成报告。"
-            "本轮仅修复结果文件格式、需求原文和真实证据引用；不要为消除校验错误重做平台写入、"
-            "修改业务逻辑、伪造证据或把未执行的业务验证改为通过。保留系统预置需求 id/requirement；"
-            "没有版本值时填写空字符串。工作包：" + str(work_package_path(item, self.project)) + "\n具体错误：\n" + errors
+            instruction + "工作包：" + str(work_package_path(item, self.project)) + "\n具体错误：\n" + errors
         )})
         return False
 
@@ -1060,6 +1285,8 @@ class PiRuntime:
         self._event("gateway_error", f"Pi 网关连接失败（第 {len(self.gateway_failures)} 次）：{detail}")
 
     def _fail(self, error: str) -> None:
+        if self.profile_timer:
+            self.profile_timer.cancel()
         self.settled = True
         db = SessionLocal()
         try:
@@ -1070,7 +1297,7 @@ class PiRuntime:
                 if _is_gateway_failure(error) and not pending_git_delivery(db, item):
                     summary = (
                         f"Pi 执行未完成：网关连接失败（session {self.session_id}）。\n"
-                        "Pi 已耗尽本轮连接重试，任务已转入复核；请确认网关恢复后使用“新会话重启任务”。"
+                        "Pi 已耗尽本轮连接重试，任务已转入复核；请确认网关恢复后使用“继承经验，开启新会话”。"
                     )
                     item.status = "review"
                     item.result_summary = summary
@@ -1097,144 +1324,6 @@ class PiRuntime:
             db.commit()
             if item and item.status == "review" and _is_gateway_failure(error):
                 _notify(f"任务《{item.title}》网关连接多次失败，已进入待复核列表", telegram=True)
-        finally:
-            db.close()
-
-
-class RClaudeRuntime:
-    """Single-shot rclaude runner for workbench investigation tasks."""
-
-    def __init__(self, item_id: str, run_id: str, project: Project, session_id: str, prompt: str) -> None:
-        self.item_id = item_id
-        self.run_id = run_id
-        self.project = project
-        self.session_id = session_id
-        self.prompt = prompt
-        self.process: subprocess.Popen[str] | None = None
-        self.final_text = ""
-        self.last_error = ""
-        self.settled = False
-
-    def start(self) -> None:
-        self.process = subprocess.Popen(
-            [_rclaude_executable(), "--workbench"],
-            cwd=self.project.repo_path,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
-        assert self.process.stdin is not None
-        self.process.stdin.write(self.prompt)
-        self.process.stdin.close()
-        threading.Thread(target=self._read_stdout, name=f"rclaude-out-{self.item_id}", daemon=True).start()
-        threading.Thread(target=self._read_stderr, name=f"rclaude-err-{self.item_id}", daemon=True).start()
-
-    def shutdown(self) -> None:
-        self.settled = True
-        db = SessionLocal()
-        try:
-            item = db.get(WorkItem, self.item_id)
-            run = db.get(ExecutionRun, self.run_id)
-            if run and run.status == "running":
-                run.status = "interrupted"
-                run.error = "工作台服务停止"
-                run.ended_at = now()
-            if item and item.status == "running":
-                item.status = "queued"
-                item.next_prompt = "工作台服务曾停止，请重新执行远端排查任务。"
-                add_event(db, item.id, "interrupted", "服务停止，rClaude 任务将重新排队")
-            db.commit()
-        finally:
-            db.close()
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-
-    def _read_stdout(self) -> None:
-        assert self.process is not None and self.process.stdout is not None
-        try:
-            for line in self.process.stdout:
-                self._consume_event(line)
-            returncode = self.process.wait(timeout=5)
-            if not self.settled:
-                if returncode == 0:
-                    self._complete()
-                else:
-                    self._fail(self.last_error or f"rClaude 进程退出: {returncode}")
-        except Exception as exc:
-            if not self.settled:
-                self._fail(f"rClaude 输出读取失败: {exc}")
-        finally:
-            _remove_runtime(self.item_id, self)
-
-    def _read_stderr(self) -> None:
-        assert self.process is not None and self.process.stderr is not None
-        for line in self.process.stderr:
-            if line.strip():
-                self.last_error = line.strip()
-
-    def _consume_event(self, line: str) -> None:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            return
-        if event.get("type") == "result":
-            if event.get("is_error"):
-                self.last_error = str(event.get("result") or "rClaude 执行失败")
-            elif event.get("result"):
-                self.final_text = str(event["result"])
-            return
-        message = event.get("message")
-        if isinstance(message, dict):
-            text = _assistant_text(message)
-            if text:
-                self.final_text = text
-
-    def _complete(self) -> None:
-        if self.settled:
-            return
-        self.settled = True
-        db = SessionLocal()
-        try:
-            item = db.get(WorkItem, self.item_id)
-            run = db.get(ExecutionRun, self.run_id)
-            if item is None or run is None or not _is_current_runtime(self.item_id, self):
-                return
-            final_text = self.final_text or "rClaude 已完成远端排查，但未返回文本报告。"
-            backfill_acceptance_matrix(db, item, self.project, final_text)
-            run.status = "success"
-            run.final_text = final_text
-            run.ended_at = now()
-            item.status = "done"
-            item.completed_at = now()
-            item.result_summary = final_text
-            item.diff_summary = "rClaude 远端只读排查，未收集 Git 复核差异。"
-            item.changed_files = ""
-            item.next_prompt = None
-            item.error = None
-            add_event(db, item.id, "completed", "rClaude 已完成远端只读排查，无需人工复核")
-            db.commit()
-            _notify(f"远端排查任务《{item.title}》已完成")
-        finally:
-            db.close()
-
-    def _fail(self, error: str) -> None:
-        self.settled = True
-        db = SessionLocal()
-        try:
-            item = db.get(WorkItem, self.item_id)
-            run = db.get(ExecutionRun, self.run_id)
-            if item and _is_current_runtime(self.item_id, self):
-                item.status = "failed"
-                item.error = error[:12000]
-                add_event(db, item.id, "failed", "rClaude 远端排查失败", {"error": error[:2000]})
-            if run:
-                run.status = "failed"
-                run.error = error[:12000]
-                run.ended_at = now()
-            db.commit()
         finally:
             db.close()
 
@@ -1313,7 +1402,7 @@ def schedule_codex_escalation(item_id: str) -> None:
 
 
 def _run_codex_escalation(item_id: str) -> None:
-    executor_label = review_escalation_label()
+    executor_label = "Codex"
     db = SessionLocal()
     try:
         item = db.get(WorkItem, item_id)
@@ -1346,7 +1435,7 @@ def _run_codex_escalation(item_id: str) -> None:
                 f"{executor_label} 协助诊断完成",
                 {"summary": result.summary, "artifact_path": str(result.artifact_path) if result.artifact_path else None},
             )
-            db.flush()
+            db.commit()
             diagnosis_event = pending_review_diagnosis(db, item)
             diagnosis = latest_review_escalation_context(db, item.id)
             if item.status == "running":
@@ -1354,17 +1443,12 @@ def _run_codex_escalation(item_id: str) -> None:
                     runtime = _runtimes.get(item.id)
                 if runtime:
                     try:
-                        runtime.send(
-                            {
-                                "id": f"diagnosis-{uuid4().hex}",
-                                "type": "prompt",
-                                "message": f"并行只读诊断已返回。请将其与当前修复方案对碰，按证据决定是否调整；Pi 仍是唯一写入者。\n\n{diagnosis}",
-                            }
+                        runtime.send_diagnosis(
+                            diagnosis_event.id,
+                            f"并行只读诊断已返回。请将其与当前修复方案对碰，按证据决定是否调整；Pi 仍是唯一写入者。\n\n{diagnosis}",
                         )
-                    except RuntimeError:
+                    except (RuntimeError, OSError):
                         add_event(db, item.id, "codex_escalation_queued", f"{executor_label} 诊断已就绪，Pi 会话离线，结论已排入下一轮")
-                    else:
-                        _record_diagnosis_delivery(db, item, diagnosis_event)
                 else:
                     add_event(db, item.id, "codex_escalation_queued", f"{executor_label} 诊断已就绪，结论已排入下一轮 Pi")
             elif item.status == "queued":
@@ -1380,6 +1464,62 @@ def _run_codex_escalation(item_id: str) -> None:
         db.close()
 
 
+def _fresh_session_handoff(db, item: WorkItem, project: Project) -> str:
+    previous = db.query(ExecutionRun).filter_by(work_item_id=item.id).order_by(desc(ExecutionRun.started_at)).first()
+    if previous is None:
+        return ""
+    result = task_result_summary(db, item) or {}
+    package = work_package_path(item, project)
+    context_url = f"${{{_CONTRACT_ENV['workbench_api']}}}/api/workbench/items/{item.id}/review/context"
+    lines = [
+        "新会话交接（仅继承任务记录，不加载旧会话对话）：",
+        f"最近运行：{previous.id}；状态：{previous.status}；结果来源运行：{result.get('run_id') or '继承/预置记录'}。",
+        f"完整记录：{package / RESULT_FILE if package else '无工作包'}；证据：{package / CONTRACT['work_package']['evidence_dir'] if package else '见任务记录中的来源'}。",
+        f"累计需求和反馈：GET {context_url}。开始前读取全部 requirements 及累计反馈，保留此前已满足的要求；不要只处理最新一次驳回。",
+        "以下均为历史记录，不代表本轮已完成或验证通过；hypothesis 是未证实假设。先核对当前工作区、平台版本及未确认写入，避免重复执行业务操作。未记录的经验不猜测，不要求补交接报告。",
+    ]
+    footer = "交接摘要最多 4800 字符；长字段及更早记录的细节按上述结果文件、累计反馈和证据入口回读。"
+    remaining = max(0, 4800 - len("\n".join(lines)) - len(footer) - 2)
+
+    def short(value, limit=120):
+        text = str(value or "").strip()
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    def append(label, value):
+        nonlocal remaining
+        if not value:
+            return
+        line = f"{label}：{value}"
+        if len(line) + 1 <= remaining:
+            lines.append(line)
+            remaining -= len(line) + 1
+
+    def append_rows(label, rows, fields, count=3):
+        for row in reversed(rows[-count:]):
+            append(label, json.dumps({key: short(row.get(key)) for key in fields if row.get(key)}, ensure_ascii=False))
+
+    report = result.get("report") or {}
+    append("历史改动结论", short(report.get("change") or item.result_summary or previous.final_text, 500))
+    append("历史验证范围", short(report.get("verification"), 250))
+    append("必要待办", short(report.get("todo"), 250))
+    append("最近运行错误", short(previous.error, 200))
+    append("行为版本", result.get("behavior_revision"))
+    runtime = result.get("runtime", {})
+    append("历史业务验证", json.dumps({key: short(runtime.get(key)) for key in ("status", "method", "evidence")}, ensure_ascii=False))
+    append_rows("失败经验", result.get("failure_evidence", []), ("symptom", "observed", "source", "hypothesis", "decision"))
+    feedback_events = db.query(TaskEvent).filter(
+        TaskEvent.work_item_id == item.id,
+        TaskEvent.kind.in_(["review_rejected", "supplement_sent", "supplement_queued"]),
+    ).order_by(desc(TaskEvent.id)).limit(3).all()
+    for event in feedback_events:
+        payload = json.loads(event.payload or "{}")
+        append(f"历史反馈 #{event.id}", short(payload.get("feedback") or payload.get("message"), 200))
+    append_rows("平台对象", result.get("platform_changes", []), ("target", "code", "change", "status", "evidence"))
+    append_rows("需求入口", result.get("requirements", []), ("id", "entry", "target", "change", "status", "verification"))
+    lines.append(footer)
+    return "\n".join(lines)
+
+
 def _execution_prompt(db, item: WorkItem, project: Project, delivery: dict | None) -> tuple[str, TaskEvent | None]:
     reuse_context = db.query(ExecutionRun.id).filter_by(
         work_item_id=item.id, session_id=item.session_id,
@@ -1389,9 +1529,17 @@ def _execution_prompt(db, item: WorkItem, project: Project, delivery: dict | Non
         if item.next_prompt and item.next_prompt != delivery["prompt"]:
             prompt += f"\n\n{item.next_prompt}"
         return prompt, None
-    if work_item_executor(item) == "rclaude":
-        return build_rclaude_prompt(item, project), None
     prompt = build_task_prompt(item, project, reuse_context=reuse_context)
+    policy = db.query(TaskEvent).filter_by(work_item_id=item.id, kind="prompt_policy").order_by(desc(TaskEvent.id)).first()
+    policy_version = {"version": 3, "session_id": item.session_id}
+    if policy is None or json.loads(policy.payload or "{}") != policy_version:
+        if reuse_context:
+            prompt += "\n本会话工作台规则已更新：执行、检索、验证和交付流程按当前系统指令及工具协议执行；原始需求、用户反馈、授权边界和真实证据继续保留。\n"
+        add_event(db, item.id, "prompt_policy", "已采用工作台提示词 v3", policy_version)
+    if not reuse_context:
+        handoff = _fresh_session_handoff(db, item, project)
+        if handoff:
+            prompt += f"\n\n{handoff}"
     diagnosis_event = pending_review_diagnosis(db, item)
     diagnosis = latest_review_escalation_context(db, item.id)
     if diagnosis and diagnosis not in prompt:
@@ -1399,17 +1547,9 @@ def _execution_prompt(db, item: WorkItem, project: Project, delivery: dict | Non
     return prompt, diagnosis_event if diagnosis else None
 
 
-def _record_diagnosis_delivery(db, item: WorkItem, diagnosis_event: TaskEvent | None) -> None:
-    if diagnosis_event:
-        add_event(db, item.id, "codex_escalation_delivered", "诊断已发送至当前 Pi 会话", {
-            "diagnosis_event_id": diagnosis_event.id, "session_id": item.session_id,
-        })
-        db.commit()
-
-
 def start_work_item(item_id: str) -> None:
     db = SessionLocal()
-    runtime: PiRuntime | RClaudeRuntime | None = None
+    runtime: PiRuntime | None = None
     try:
         item = db.get(WorkItem, item_id)
         if item is None:
@@ -1447,8 +1587,6 @@ def start_work_item(item_id: str) -> None:
         if not delivery:
             prepare_acceptance_matrix(db, item, project)
         executor = work_item_executor(item)
-        if executor == "rclaude" and item.mode != "investigate":
-            raise ValueError("rClaude 当前只支持探索排查任务")
         session_id = item.session_id or uuid4().hex
         item.session_id = session_id
         run_id = new_id()
@@ -1457,21 +1595,19 @@ def start_work_item(item_id: str) -> None:
         run = ExecutionRun(id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=started_at)
         db.add(run)
         baseline = _record_review_baseline(db, item, project) if item.mode != "investigate" and not delivery else None
-        add_event(db, item.id, "started", "rClaude 已领取远端排查任务" if executor == "rclaude" else "Pi 已领取任务并开始执行", {"run_id": run.id, "executor": executor})
+        add_event(db, item.id, "started", "Pi 已领取任务并开始执行", {"run_id": run.id, "executor": executor})
         db.commit()
-        if executor == "rclaude":
-            runtime = RClaudeRuntime(item.id, run.id, project, session_id, prompt)
-        else:
-            runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
-            runtime.reviewer_enabled = item.reviewer_enabled
-            runtime.work_mode = item.mode
-            runtime.work_package_path = str(package) if package else None
-            runtime.work_package_candidate = str(proposed_work_package_path(item, project))
-            runtime.review_baseline = baseline
+        runtime = PiRuntime(item.id, run.id, project, session_id, prompt)
+        runtime.reviewer_enabled = item.reviewer_enabled
+        runtime.work_mode = item.mode
+        runtime.work_package_path = str(package) if package else None
+        runtime.work_package_candidate = str(proposed_work_package_path(item, project))
+        runtime.review_baseline = baseline
+        runtime.execution_profile = execution_escalation(db, item.id)
+        runtime.pending_diagnosis_event_id = diagnosis_event.id if diagnosis_event else None
         with _runtime_lock:
             _runtimes[item.id] = runtime
         runtime.start()
-        _record_diagnosis_delivery(db, item, diagnosis_event)
     except Exception as exc:
         logger.exception("Failed to start work item: {}", item_id)
         item = db.get(WorkItem, item_id)
@@ -1679,12 +1815,12 @@ def restart_pi_runtime(item_id: str) -> None:
         new_runtime.work_mode = item.mode
         new_runtime.work_package_path = str(package) if package else None
         new_runtime.work_package_candidate = str(proposed_work_package_path(item, project))
+        new_runtime.pending_diagnosis_event_id = diagnosis_event.id if diagnosis_event else None
         with _runtime_lock:
             if _runtimes.get(item.id) not in {None, old_runtime}:
                 raise RuntimeError("任务已有新的 Pi 会话")
             _runtimes[item.id] = new_runtime
         new_runtime.start()
-        _record_diagnosis_delivery(db, item, diagnosis_event)
     except Exception as exc:
         logger.exception("Failed to restart Pi runtime: {}", item_id)
         if new_runtime is not None:
@@ -1708,7 +1844,7 @@ def restart_pi_runtime(item_id: str) -> None:
 
 
 def restart_pi_in_new_session(item_id: str) -> None:
-    """Discard the polluted Pi context and queue the task with a fresh session."""
+    """Queue a fresh Pi session while retaining task records and pending feedback."""
     db = SessionLocal()
     runtime: PiRuntime | None = None
     try:
@@ -1743,11 +1879,16 @@ def restart_pi_in_new_session(item_id: str) -> None:
         for entry in review:
             entry.status = "superseded"
             entry.decided_at = now()
+        previous_session_id = item.session_id
         item.session_id = uuid4().hex
         item.status = "queued"
         item.error = None
-        item.next_prompt = "此前 Pi 会话发生网关连接失败或上下文污染。请在全新 session 中从当前工作区状态重新检查并继续任务，不要假设此前会话已完成任何未确认操作。"
-        add_event(db, item.id, "pi_new_session_requested", "已切换到全新 Pi session，任务重新排队", {"session_id": item.session_id})
+        continuation = "用户要求开启全新 session；继承任务记录和改动经验，从当前工作区核对进度后继续。"
+        if continuation not in (item.next_prompt or ""):
+            item.next_prompt = "\n\n".join(filter(None, [item.next_prompt, continuation]))
+        add_event(db, item.id, "pi_new_session_requested", "已保留任务记录和反馈，切换到新 Pi 会话并重新排队", {
+            "previous_session_id": previous_session_id, "session_id": item.session_id,
+        })
         db.commit()
     finally:
         db.close()

@@ -9,6 +9,8 @@ const contractUrl = process.env.GALI_CONTRACT_PATH
 const contract = JSON.parse(readFileSync(contractUrl, "utf-8"));
 
 export const WORKBENCH_MODE_ENTRY = contract.session_entries.workbench_mode;
+export const REVIEWER_RUN_ENTRY = contract.session_entries.reviewer_run;
+export const FUYUN_PENDING_ENTRY = contract.session_entries.fuyun_pending;
 export const WORKBENCH_MODE_NOTIFICATION = contract.notifications.mode_change;
 export const WORK_MODE_ENV = contract.env.work_mode;
 export const WORK_ITEM_ID_ENV = contract.env.work_item_id;

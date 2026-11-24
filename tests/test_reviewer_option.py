@@ -12,7 +12,7 @@ from contracts import CONTRACT
 from database.session import Base, get_db
 from models.workbench import Project, WorkItem
 from services import pi_workbench_service
-from services.workbench_service import build_task_prompt, latest_reviewer_snapshot
+from services.workbench_service import build_task_prompt, ensure_work_package, latest_reviewer_snapshot
 
 
 @pytest.mark.parametrize("redmine", [False, True])
@@ -46,14 +46,11 @@ def test_creation_persists_reviewer_choice_and_keeps_mode_independent(tmp_path, 
         assert created["reviewer_enabled"] is expected
         assert client.get(f"/api/workbench/items/{item.id}").json()["reviewer_enabled"] is expected
         assert client.get("/api/workbench").json()["items"][0]["reviewer_enabled"] is expected
+        ensure_work_package(db, item, project)
         for reuse_context in [False, True]:
             prompt = build_task_prompt(item, project, reuse_context=reuse_context)
-            if expected:
-                assert "本任务启用独立 Reviewer" in prompt
-            else:
-                assert "不要调用 reviewer" in prompt
-                assert "Standards / Spec 双轴自检" in prompt
-                assert "完成报告前只调用一次 reviewer" not in prompt
+            assert "本任务启用独立 Reviewer" not in prompt
+            assert "不要调用 reviewer" not in prompt
         if not expected:
             snapshot = latest_reviewer_snapshot(db, item.id)
             assert snapshot["execution_status"] == "skipped"

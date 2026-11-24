@@ -99,14 +99,12 @@ def test_original_requirement_identity_is_checked_at_recording(task, mutation):
     assert item_dict(db, item)["task_result"]["issues"]
 
 
-@pytest.mark.parametrize("defect", ["entry", "evidence", "failed", "method"])
+@pytest.mark.parametrize("defect", ["evidence", "failed", "method"])
 def test_incomplete_or_failed_verification_cannot_claim_business_passed(task, defect):
     db, _, _, item, package = task
     result = cover(load(package))
     result["runtime"] = dict(status="passed", method="business", evidence="business: 业务账号调用按钮，返回预期错误")
-    if defect == "entry":
-        result["requirements"][1]["entry"] = ""
-    elif defect == "evidence":
+    if defect == "evidence":
         result["requirements"][1]["verification"] = "passed"
     elif defect == "failed":
         result["requirements"][1].update(verification="failed", evidence="接口返回500")
@@ -117,6 +115,19 @@ def test_incomplete_or_failed_verification_cannot_claim_business_passed(task, de
     summary = task_result_summary(db, item)
     assert summary["issues"]
     assert summary["runtime"]["status"] == "pending"
+
+
+def test_missing_entry_is_a_soft_warning_and_preserves_business_verification(task):
+    db, _, _, item, package = task
+    result = cover(load(package))
+    result["requirements"][1]["entry"] = ""
+    result["runtime"] = dict(status="passed", method="business", evidence="business: 业务账号调用按钮，返回预期错误")
+    save(package, result)
+    record_task_result(db, item, package, "run-1")
+    summary = task_result_summary(db, item)
+    assert summary["issues"] == []
+    assert any("入口" in warning for warning in summary["soft_warnings"])
+    assert summary["runtime"] == result["runtime"]
 
 
 def test_platform_objects_accumulate_and_rollback_replaces_same_object(task):
@@ -384,7 +395,7 @@ def test_failed_business_evidence_remains_visible_and_unchanged_result_is_not_du
     assert task_result_summary(db, item)["runtime"] == result["runtime"]
 
 
-def test_behavior_revision_requires_failure_evidence(task):
+def test_behavior_revision_alone_does_not_require_failure_evidence(task):
     db, _, _, item, package = task
     result = cover(load(package))
     result["behavior_revision"] = 2
@@ -392,7 +403,9 @@ def test_behavior_revision_requires_failure_evidence(task):
     save(package, result)
     record_task_result(db, item, package, "run-2")
     summary = task_result_summary(db, item)
-    assert "行为版本已变化但缺少重复失败取证记录" in summary["issues"]
+    assert summary["issues"] == []
+    assert summary["runtime"]["status"] == "pending"
+    assert summary["failure_evidence"] == []
 
 
 def test_behavior_revision_accepts_structured_failure_evidence(task):

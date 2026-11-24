@@ -2,11 +2,13 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { commandConfirmationReason, investigationMutationReason, reviewerDisabledReason, writeConfirmationReason } from "./workbench-gate-policy.mjs";
+import { investigationMutationReason, reviewerDisabledReason } from "./workbench-gate-policy.mjs";
 import { formatScoutEvidence } from "./workbench-scout-format.mjs";
-import { REVIEWER_ENABLED_ENV, KNOWLEDGE_ACTOR_ENV, WORK_ITEM_ID_ENV, WORK_MODE_ENV, WORK_RUN_ID_ENV, WORKBENCH_API_ENV, WORKBENCH_MODE_ENTRY, WORKBENCH_MODE_NOTIFICATION } from "./workbench-contract.mjs";
+import { prepareWorkbenchReview } from "./workbench-review.mjs";
+import { buildWorkbenchGuidance } from "./workbench-guidance.mjs";
+import contract, { REVIEWER_ENABLED_ENV, KNOWLEDGE_ACTOR_ENV, WORK_ITEM_ID_ENV, WORK_MODE_ENV, WORK_RUN_ID_ENV, WORKBENCH_API_ENV, WORKBENCH_MODE_ENTRY, WORKBENCH_MODE_NOTIFICATION } from "./workbench-contract.mjs";
 
 const protectedTools = new Set(["resolve_redmine_issue", "resolve_redmine_issues", "log_redmine_time"]);
 
@@ -171,19 +173,18 @@ function parseScoutReport(text: string): Record<string, any> | null {
 export default function workbenchGate(pi: ExtensionAPI) {
 	let mode = process.env[WORK_MODE_ENV] || "change";
 	const reviewerEnabled = process.env[REVIEWER_ENABLED_ENV] !== "0";
-	pi.on("before_agent_start", async event => {
-		const guidance: string[] = [];
-		if (process.env.PI_SUBAGENT !== "1") {
-			guidance.push("知识检索默认轻量执行：主 Agent 直接 knowledge_search 一次，回读最相关的 1–2 篇实体页；没有具体入口、字段或业务约束增量就停止，转当前代码/配置调查。不要默认启动 knowledge_scout；只有需要跨页归纳既有设计且直接查询不足时才使用，未命中不是自动升级理由。超时或失败不重试同一问题，续跑复用已核对知识，仅出现新的具体对象或问题才补查。此策略覆盖旧会话中的开工先探查要求。");
-		}
-		if (process.env.PI_SUBAGENT !== "1") {
-			guidance.push("报告采用结果卡片，覆盖旧会话的格式要求：只留改动、验证、待办（如有）、证据，不写交付状态行。工作包 JSON 为事实源，只更新 report.change/verification/todo 的短结论；关闭独立 Reviewer 时另写 report.standards/spec 自检。prepare_delivery 生成整份报告和验收矩阵，不再手写报告正文；简单任务正文约200字。未部署或业务待验只在 todo 说明必要动作和原因；实际数据清空或不可逆风险保留一句提醒。详细需求、同构/克隆对象覆盖、人工步骤及失败过程留在原 JSON/evidence，不另整理历史，不因报告缺固定章节阻断。Standards / Spec 分开记录，独立复核结论由工作台按当前行为版本补入。acceptance 引用已有证据，不为六层新增测试；通过且内容未变不重复验证或校验。最终只回复必要待办和工作包位置，不复述报告。实际授权、平台备份、写后回读及安全门禁继续生效。");
-		}
-		guidance.push("浮云任务完成配置或后端改动后优先使用 fuyun_verify 固定验证入口，先读 /Users/gali/.pi/agent/references/fuyun-verification.md；项目差异取项目根 AGENTS.md 的 fuyun-verify 配置。复用仍有效的写后回读和测试证据，JSON 在收尾集中更新；业务写入仍走原 fuyun_execute 门禁。");
-		if (!reviewerEnabled) {
-			guidance.push("本工作台任务已关闭独立 Reviewer，此选择覆盖通用流程中的强制 reviewer 要求。不要调用 reviewer 或委派其他 Agent 代做独立复核；由主 Agent 完成 Standards / Spec 双轴自检与必要验证，注明独立复核未启用，按任务模式交人工验收或归档。");
-		}
-		if (guidance.length) return { systemPrompt: `${event.systemPrompt}\n\n${guidance.join("\n\n")}` };
+	const restoreMode = (ctx?: Pick<ExtensionContext, "sessionManager">) => {
+		const entry = ctx?.sessionManager.getBranch().findLast(entry => entry.type === "custom" && entry.customType === WORKBENCH_MODE_ENTRY);
+		const stored = entry?.type === "custom" ? (entry.data as { mode?: string } | undefined)?.mode : undefined;
+		if (contract.modes.includes(stored)) mode = stored;
+	};
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (process.env.PI_SUBAGENT === "1") return;
+		restoreMode(ctx);
+		const systemPrompt = event.systemPrompt.replace(/\n?## Pi 独立任务复核\s*\n[\s\S]*?(?=\n## |$)/, "\n");
+		const guidance = buildWorkbenchGuidance({ mode, reviewerEnabled, itemId: process.env[WORK_ITEM_ID_ENV],
+			packagePath: process.env[contract.env.work_package] || process.env[contract.env.work_package_candidate], taskContext: event.prompt });
+		return { systemPrompt: `${systemPrompt}\n\n${guidance}` };
 	});
 	pi.registerCommand("workbench-reload", {
 		description: "重新加载工作台扩展、Skill、Prompt 和上下文文件",
@@ -193,8 +194,11 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
+		restoreMode(ctx);
 		const reviewerReason = reviewerDisabledReason(event.toolName, event.input, reviewerEnabled);
 		if (reviewerReason) return { block: true, reason: reviewerReason };
+		const reviewContextError = await prepareWorkbenchReview(pi, event, ctx, mode);
+		if (reviewContextError) return reviewContextError;
 		if (protectedTools.has(event.toolName)) {
 			return { block: true, reason: "Redmine 状态只能在工作台复核通过后更新" };
 		}
@@ -209,27 +213,13 @@ export default function workbenchGate(pi: ExtensionAPI) {
 			return { block: true, reason: "任务已升级为普通变更；工作台正在初始化工作包，请重新执行本次操作。" };
 		}
 
-		let reason: string | undefined;
-		if (event.toolName === "bash") {
-			const command = String(event.input.command ?? "");
-			reason = commandConfirmationReason(command);
-		}
-
-		if (event.toolName === "edit" || event.toolName === "write") {
-			const target = String(event.input.path ?? event.input.file_path ?? "");
-			if (target) reason = writeConfirmationReason(target, ctx.cwd);
-		}
-
-		if (!reason) return undefined;
-		const confirmed = await ctx.ui.confirm("需要你的确认", reason);
-		if (!confirmed) return { block: true, reason: "用户拒绝了本次操作" };
 		return undefined;
 	});
 
 	pi.registerTool({
 		name: "ask_workbench",
 		label: "请求用户处理阻塞",
-		description: "任务缺少必要信息、权限或人工决策而无法继续执行时，通过工作台向用户提问并等待回答。仅剩人工验证或业务回归时，把必要待办写入 JSON 的 report.todo，详细步骤、输入和预期写入 runtime.evidence 或 evidence；runtime.status 保持 pending，交人工复核。无工作包时在最终回复说明。提问开头简述已完成的改动和当前卡点。",
+		description: "仅业务口径冲突、授权范围变化、不可逆操作或无法自行查得且影响实施的必要信息，才向用户提问并等待；先查当前配置、记录和已有回复。样本不足、业务待验、矩阵/格式和复核次数问题按系统指令自行处理，不请求批准放行。提问简述已完成改动、必须由用户决定的事项及影响。",
 		parameters: Type.Object({
 			question: Type.String({ description: "需要用户回答或处理的具体问题" }),
 		}),
@@ -245,8 +235,48 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "prepare_delivery",
 		label: "校验并生成交付材料",
-		description: "补齐任务结果 JSON 后调用：report.change/verification/todo 各写一两句，关闭独立 Reviewer 时另写 report.standards/spec 自检。统一校验需求、字段和证据，生成改动/验证/待办（如有）/证据四项短报告及验收矩阵，返回具体错误与摘要；不要手写报告。启用 Reviewer 时在其前调用，工作台收尾补入本轮双轴结论。内容未变不重复调用；check_only=true 只检查并预览，不写文件。",
-		parameters: Type.Object({ check_only: Type.Optional(Type.Boolean()) }),
+		description: "合并差量 updates，校验并生成报告/结果JSON/验收矩阵。requirements 按预置 id、platform_changes 按 target、acceptance 按层 id 合并，runtime/report 按字段合并，未传项保留。自动带入本轮当前行为版本的 verification_records/reviewer，并同步 runtime 验收层。report 各写一两句，关闭 Reviewer 时补 standards/spec。校验失败不落盘，修正后重传本次更新；check_only 仅预览，内容未变复用已有结果。",
+		parameters: Type.Object({
+			check_only: Type.Optional(Type.Boolean()),
+			updates: Type.Optional(Type.Object({
+				behavior_revision: Type.Optional(Type.Integer({ minimum: 1, description: "行为逻辑变化才递增；仅补文档、证据或重复验证保持版本" })),
+				requirements: Type.Optional(Type.Array(Type.Object({
+					id: Type.String(), entry: Type.Optional(Type.String()), target: Type.Optional(Type.String()),
+					change: Type.Optional(Type.String()), status: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("covered"), Type.Literal("n/a")])),
+					verification: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("passed"), Type.Literal("failed"), Type.Literal("n/a")])),
+					evidence: Type.Optional(Type.String({ description: "引用已有证据路径或 verification_records，不抄录完整过程" })),
+				}), { maxItems: 100 })),
+				platform_changes: Type.Optional(Type.Array(Type.Object({
+					target: Type.String({ description: "实际平台对象 type:id；Git 代码和工作包文件不填此处" }), name: Type.Optional(Type.String()), change: Type.Optional(Type.String()),
+					code: Type.Optional(Type.String({ description: "实际 formCode/viewCode/编排编码，不以对象 ID 代替" })),
+					code_path: Type.Optional(Type.String({ description: "实际 JSON 属性路径、SQL 节点或事件位置" })),
+					code_before: Type.Optional(Type.String({ description: "相关 SQL/JS/配置修改前片段；未知留空并在 change 说明" })),
+					code_after: Type.Optional(Type.String({ description: "相关 SQL/JS/配置修改后片段，不传完整平台对象" })),
+					status: Type.Optional(Type.Union([Type.Literal("applied"), Type.Literal("reverted")])),
+					version_before: Type.Optional(Type.String({ description: "真实修改前版本，未知填空字符串" })),
+					version_after: Type.Optional(Type.String({ description: "真实修改后版本，未知填空字符串" })),
+					evidence: Type.Optional(Type.String()),
+				}), { maxItems: 100 })),
+				runtime: Type.Optional(Type.Object({
+					status: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("passed"), Type.Literal("failed"), Type.Literal("n/a")])),
+					method: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("api"), Type.Literal("business"), Type.Literal("manual")])),
+					evidence: Type.Optional(Type.String()),
+				})),
+				acceptance: Type.Optional(Type.Array(Type.Object({
+					id: Type.Union([Type.Literal("scope"), Type.Literal("platform"), Type.Literal("code"), Type.Literal("data"), Type.Literal("runtime"), Type.Literal("evidence")]),
+					status: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("passed"), Type.Literal("failed"), Type.Literal("n/a")])),
+					evidence: Type.Optional(Type.String()),
+				}), { maxItems: 6 })),
+				report: Type.Optional(Type.Object({
+					change: Type.Optional(Type.String()), verification: Type.Optional(Type.String()), todo: Type.Optional(Type.String()),
+					standards: Type.Optional(Type.String()), spec: Type.Optional(Type.String()),
+					deliverables: Type.Optional(Type.Array(Type.Object({ title: Type.String(), path: Type.String({ description: "工作包内实际成果文件的相对路径" }) }), { maxItems: 30 })),
+				})),
+				failure_evidence: Type.Optional(Type.Array(Type.Object({
+					symptom: Type.String(), observed: Type.String(), source: Type.String(), decision: Type.String(), hypothesis: Type.Optional(Type.String()),
+				}), { maxItems: 50 })),
+			})),
+		}),
 		async execute(_toolCallId, params) {
 			const result = await knowledgeRequest(`/api/workbench/items/${process.env[WORK_ITEM_ID_ENV]}/delivery/prepare`, params);
 			return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result, isError: !result.valid };

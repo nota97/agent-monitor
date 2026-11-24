@@ -196,6 +196,16 @@ exit(3)
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"获取窗口坐标超时: {app_name}") from exc
+    if result.returncode != 0 and bundle_id:
+        # 应用已运行但尚未创建窗口时，open 可能异步创建窗口，再给它一次机会。
+        subprocess.run(["open", "-b", bundle_id], check=False, timeout=5)
+        result = subprocess.run(
+            ["swift", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"未找到窗口: {app_name}")
     match = re.search(r"(-?\d+),\s*(-?\d+),\s*(\d+),\s*(\d+)", result.stdout.strip())

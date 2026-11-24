@@ -10,6 +10,7 @@ if [ -f .env ]; then
 fi
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+source scripts/node-env.sh
 
 if [ ! -x .venv/bin/python ]; then
   echo "缺少已安装的运行环境，请先执行 scripts/bootstrap.sh" >&2
