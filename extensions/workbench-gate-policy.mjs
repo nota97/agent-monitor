@@ -1,6 +1,32 @@
 import os from "node:os";
 import path from "node:path";
 
+export function fuyunArtifactWriteReason(toolName, input = {}, cwd = process.cwd(), evidenceDir) {
+	const forbidden = value => {
+		const target = path.resolve(cwd, value);
+		if (evidenceDir && isInside(target, path.resolve(evidenceDir))) return false;
+		const parts = target.split(path.sep);
+		return parts.some((part, index) => part === "db" && parts[index + 1] === "fuyun");
+	};
+	let blocked = false;
+	if (toolName === "write" || toolName === "edit") {
+		blocked = forbidden(String(input.path ?? input.file_path ?? ""));
+	} else if (toolName === "bash") {
+		const command = String(input.command || "");
+		const paths = command.match(/[^\s"'`<>();,=]*\bdb\/fuyun(?:\/[^\s"'`<>();,=]*)?/g) || [];
+		const scriptWrite = /\.(?:write_text|write_bytes|mkdir)\s*\(/.test(command);
+		blocked = scriptWrite && paths.some(forbidden);
+		for (const call of command.match(/\b(?:mkdir|cp|mv|tee|touch)\b[^;&|\n]*/g) || []) {
+			const [name, ...args] = call.trim().split(/\s+/);
+			const targets = args.filter(arg => !arg.startsWith("-"));
+			const destinations = name === "cp" || name === "mv" ? targets.slice(-1) : targets;
+			blocked ||= destinations.some(target => forbidden(target.replace(/^["']|["']$/g, "")));
+		}
+		for (const target of command.matchAll(/>>?\s*["']?([^\s"';|&]+)/g)) blocked ||= forbidden(target[1]);
+	}
+	return blocked ? "浮云配置、脚本副本及验证材料请写入当前任务工作包的 evidence/，不要写入后端 db/fuyun/；平台变更通过受控工具应用和回读。" : undefined;
+}
+
 export function reviewerDisabledReason(toolName, input, enabled) {
 	if (enabled || toolName !== "subagent") return undefined;
 	const requests = [input, ...(input.tasks || []), ...(input.chain || [])];

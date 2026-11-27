@@ -1,9 +1,7 @@
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-import subprocess
 
 from models.workbench import WorkItem
-from services.pi_workbench_service import _claim_queued_work_item, _git_output, _work_package_strays, capture_review_baseline, collect_review, stage_new_non_test_files
+from services.pi_workbench_service import _claim_queued_work_item, _git_output, _work_package_strays, collect_review
 
 
 def test_collect_review_uses_nested_repo_and_lists_current_work_package(tmp_path, monkeypatch):
@@ -70,44 +68,6 @@ def test_work_package_strays_only_reports_current_issue_outside_package(tmp_path
         "work/217342-precheck.json",
         "work/217342-scratch",
     ]
-
-
-def test_stage_new_non_test_files_stages_only_files_created_after_baseline(tmp_path):
-    repo = tmp_path / "backend"
-    repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    (repo / "existing.txt").write_text("existing", encoding="utf-8")
-    baseline = capture_review_baseline(str(tmp_path))
-    (repo / "src").mkdir()
-    (repo / "src" / "新文件.py").write_text("created", encoding="utf-8")
-    (repo / "tests").mkdir()
-    (repo / "tests" / "test_created.py").write_text("test", encoding="utf-8")
-    (repo / "src" / "service_test.py").write_text("test", encoding="utf-8")
-    staged = stage_new_non_test_files(str(tmp_path), baseline)
-    cached = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "-z"], cwd=repo, check=True, capture_output=True, text=True
-    ).stdout.split("\0")
-    untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard"], cwd=repo, check=True, capture_output=True, text=True
-    ).stdout.splitlines()
-
-    assert staged == ["[backend] src/新文件.py"]
-    assert cached == ["src/新文件.py", ""]
-    assert untracked == ["existing.txt", "src/service_test.py", "tests/test_created.py"]
-
-
-def test_stage_new_non_test_files_removes_unheld_git_index_lock(tmp_path):
-    repo = tmp_path / "backend"
-    repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    baseline = capture_review_baseline(str(tmp_path))
-    (repo / "created.py").write_text("created", encoding="utf-8")
-    (repo / ".git" / "index.lock").touch()
-
-    staged = stage_new_non_test_files(str(tmp_path), baseline)
-
-    assert staged == ["[backend] created.py"]
-    assert not (repo / ".git" / "index.lock").exists()
 
 
 def test_claim_queued_work_item_only_succeeds_once(tmp_path):

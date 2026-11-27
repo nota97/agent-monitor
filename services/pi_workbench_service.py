@@ -51,7 +51,6 @@ _GATEWAY_FAILURE_MARKERS = (
     "overloaded",
 )
 _WORKBENCH_MODE_CHANGE_NOTIFICATION = CONTRACT["notifications"]["mode_change"]
-_TEST_DIRECTORIES = {"test", "tests", "__tests__"}
 
 
 def now() -> datetime:
@@ -240,24 +239,6 @@ def _untracked_files(repo: Path) -> list[str] | None:
     return [path for path in result.stdout.split("\0") if path]
 
 
-def _is_unit_test_file(path: str) -> bool:
-    parts = Path(path).parts
-    if any(part.casefold() in _TEST_DIRECTORIES for part in parts[:-1]):
-        return True
-    name = parts[-1]
-    folded_name = name.casefold()
-    stem = Path(name).stem
-    return (
-        folded_name.startswith("test_")
-        or stem.casefold().endswith("_test")
-        or ".test." in folded_name
-        or ".spec." in folded_name
-        or stem.endswith("Test")
-        or stem.endswith("Tests")
-        or stem.endswith("TestCase")
-    )
-
-
 def _reviewer_contract(text: str) -> dict | None:
     spec = CONTRACT["reviewer_result"]
     matches = [line[len(spec["marker"]):] for line in text.splitlines() if line.startswith(spec["marker"])]
@@ -305,60 +286,6 @@ def capture_review_baseline(project_path: str) -> dict:
             }
         )
     return {"captured_at": now().isoformat(), "repositories": repositories}
-
-
-def _clear_stale_git_index_lock(repo: Path) -> bool:
-    lock = repo / ".git" / "index.lock"
-    if not lock.is_file():
-        return False
-    try:
-        result = subprocess.run(["lsof", "-t", str(lock)], capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if result.stdout.strip():
-        return False
-    try:
-        lock.unlink()
-    except OSError as exc:
-        logger.warning("清理遗留 Git 锁失败 [{}]: {}", repo, exc)
-        return False
-    logger.info("已清理遗留 Git 锁 [{}]", repo)
-    return True
-
-
-def stage_new_non_test_files(project_path: str, baseline: dict | None) -> list[str]:
-    baseline_by_path = {entry["path"]: entry for entry in (baseline or {}).get("repositories", [])}
-    staged = []
-    for repo in _review_repositories(project_path):
-        label = _repo_label(project_path, repo)
-        entry = baseline_by_path.get(label)
-        if entry is None or not isinstance(entry.get("untracked_files"), list):
-            continue
-        existing = set(entry["untracked_files"])
-        current = _untracked_files(repo)
-        if current is None:
-            continue
-        new_files = sorted(path for path in set(current) - existing if not _is_unit_test_file(path))
-        if not new_files:
-            continue
-        _clear_stale_git_index_lock(repo)
-        try:
-            result = subprocess.run(
-                ["git", "add", "--", *new_files],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logger.warning("自动暂存新增文件失败 [{}]: {}", label, exc)
-            continue
-        if result.returncode != 0:
-            logger.warning("自动暂存新增文件失败 [{}]: {}", label, (result.stderr or result.stdout).strip())
-            continue
-        staged.extend(f"[{label}] {path}" for path in new_files)
-    return staged
 
 
 def _work_package_files(project_path: str, item: WorkItem, started_at: datetime) -> list[str]:
@@ -1187,15 +1114,6 @@ class PiRuntime:
             if self.work_mode == "investigate":
                 stat, changed_files, diff = "只读探索任务，未收集 Git 复核差异。", "", ""
             else:
-                staged_files = stage_new_non_test_files(self.project.repo_path, self.review_baseline)
-                if staged_files:
-                    add_event(
-                        db,
-                        item.id,
-                        "git_files_staged",
-                        f"已自动暂存本轮新增的 {len(staged_files)} 个非测试文件",
-                        {"files": staged_files},
-                    )
                 stat, changed_files, diff = collect_review(
                     self.project.repo_path,
                     self.review_baseline,

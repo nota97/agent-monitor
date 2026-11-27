@@ -13,6 +13,7 @@ telegram:
   enabled: true
   bot_token: ''
   allowed_chat_ids:
+  - '9177240896'
   - '6719109986'
 screenshot:
   path: ./screenshots

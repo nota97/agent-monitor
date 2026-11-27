@@ -258,21 +258,33 @@ def test_runtime_completion_updates_report_after_reviewer(delivery, monkeypatch)
     from services import pi_workbench_service as service
 
     db, project, item, package, _ = delivery
+    repo = Path(project.repo_path) / "backend"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "existing.txt").write_text("already staged\n")
+    subprocess.run(["git", "add", "--", "existing.txt"], cwd=repo, check=True)
+    baseline = service.capture_review_baseline(project.repo_path)
+    (repo / "new-source.py").write_text("pass\n")
+    platform_copy = repo / "db/fuyun/other-task/form.json"
+    platform_copy.parent.mkdir(parents=True)
+    platform_copy.write_text('{"formModel": {}}')
+    index_before = (repo / ".git/index").read_bytes()
     prepare_delivery(db, item, project, "run")
     db.add(TaskEvent(work_item_id=item.id, kind="reviewer_completed", message="review", payload=json.dumps({
         "run_id": "run", "standards_status": "pass", "spec_status": "pass", "behavior_revision": 1, "blockers": "无"})))
     db.commit()
     factory = sessionmaker(bind=db.bind)
     runtime = service.PiRuntime(item.id, "run", project, "session", "fix", "delivery", str(package))
+    runtime.review_baseline = baseline
     runtime.final_text = "已完成"
     monkeypatch.setattr(service, "SessionLocal", factory)
     monkeypatch.setattr(service, "_runtimes", {item.id: runtime})
     monkeypatch.setattr(service, "_work_package_strays", lambda *args: [])
-    monkeypatch.setattr(service, "stage_new_non_test_files", lambda *args: [])
-    monkeypatch.setattr(service, "collect_review", lambda *args: ("", "", ""))
     monkeypatch.setattr(service, "_notify", Mock())
     runtime._complete()
+    assert (repo / ".git/index").read_bytes() == index_before
     with factory() as refreshed:
+        assert refreshed.query(TaskEvent).filter_by(work_item_id=item.id, kind="git_files_staged").count() == 0
         assert refreshed.get(WorkItem, item.id).status == "review"
         assert "Standards：pass" in refreshed.get(WorkItem, item.id).result_summary
         assert "业务待验" in refreshed.get(WorkItem, item.id).result_summary

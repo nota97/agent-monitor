@@ -1160,7 +1160,6 @@ def _settle_after_events(tmp_path, monkeypatch, suffix, events):
     monkeypatch.setattr(pi_workbench_service, "_notify", lambda *args, **kwargs: None)
     monkeypatch.setattr(pi_workbench_service, "_work_package_strays", lambda *args, **kwargs: [])
     monkeypatch.setattr(pi_workbench_service, "collect_review", lambda *args, **kwargs: ("", "", ""))
-    monkeypatch.setattr(pi_workbench_service, "stage_new_non_test_files", lambda *args, **kwargs: [])
     monkeypatch.setattr(pi_workbench_service, "backfill_acceptance_matrix", lambda *args, **kwargs: None)
     with pi_workbench_service._runtime_lock:
         pi_workbench_service._runtimes[item_id] = runtime

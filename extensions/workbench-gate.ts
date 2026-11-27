@@ -4,7 +4,7 @@ import * as nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { investigationMutationReason, reviewerDisabledReason } from "./workbench-gate-policy.mjs";
+import { fuyunArtifactWriteReason, investigationMutationReason, reviewerDisabledReason } from "./workbench-gate-policy.mjs";
 import { formatScoutEvidence } from "./workbench-scout-format.mjs";
 import { prepareWorkbenchReview } from "./workbench-review.mjs";
 import { buildWorkbenchGuidance } from "./workbench-guidance.mjs";
@@ -195,6 +195,9 @@ export default function workbenchGate(pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		restoreMode(ctx);
+		const packagePath = process.env[contract.env.work_package] || process.env[contract.env.work_package_candidate];
+		const artifactReason = fuyunArtifactWriteReason(event.toolName, event.input, ctx.cwd, packagePath && nodePath.join(packagePath, contract.work_package.evidence_dir));
+		if (artifactReason) return { block: true, reason: artifactReason };
 		const reviewerReason = reviewerDisabledReason(event.toolName, event.input, reviewerEnabled);
 		if (reviewerReason) return { block: true, reason: reviewerReason };
 		const reviewContextError = await prepareWorkbenchReview(pi, event, ctx, mode);

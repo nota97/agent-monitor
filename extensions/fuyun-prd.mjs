@@ -4,13 +4,15 @@ import { tmpdir, homedir } from 'node:os';
 import { join, resolve, relative, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-// 本地 Controller 与既有 fuyun_get 交叉核实：业务运行时读取，排除管理、任意 SQL、业务执行与无分页列表。
+// 业务运行时与日志列表只读查询，排除其他管理、任意 SQL、业务执行与无分页列表。
 const READ_APIS = new Map([
   ['/api/eform/engine/viewEngine/queryViewListPage', 'POST'],
   ['/api/eform/engine/viewEngine/querySubTableListPage', 'POST'],
   ['/api/eform/engine/formEngine/getData', 'GET'],
   ['/api/eform/engine/formEngine/getDataById', 'GET'],
   ['/api/eform/engine/boEngine/getData', 'GET'],
+  ['/api/system/log/operationlog/list', 'GET'],
+  ['/api/system/dataLog/list', 'GET'],
 ]);
 const MAX_BYTES = 1024 * 1024;
 const SECRET_KEY = /token|authorization|password|passwd|secret|cookie|api[_-]?key/i;
@@ -199,7 +201,7 @@ export function preparePrdRequest(base, params) {
     throw new Error('POST 查询需要对象形式的 query_payload');
   }
   checkBody(params.query_payload);
-  if (parsed.pathname.endsWith('ListPage')) {
+  if (parsed.pathname.endsWith('ListPage') || parsed.pathname.endsWith('/list')) {
     if (!parsed.searchParams.has('pageSize')) parsed.searchParams.set('pageSize', '20');
     if (!parsed.searchParams.has('pageNo')) parsed.searchParams.set('pageNo', '1');
   }
@@ -579,7 +581,7 @@ export function createPrdConnection(fetcher = fetch) {
       const state = scope;
       const { canonical } = resolveRequest(active, params);
       const url = new URL(canonical.endpoint, 'https://prd.invalid');
-      if (!url.pathname.endsWith('ListPage')) throw new Error('自动分页只支持白名单分页列表');
+      if (!url.pathname.endsWith('ListPage') && !url.pathname.endsWith('/list')) throw new Error('自动分页只支持白名单分页列表');
       const maxPages = limits.max_pages ?? 5, maxRows = limits.max_rows ?? 500, idField = limits.id_field ?? 'id';
       if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 10 || !Number.isInteger(maxRows) || maxRows < 1 || maxRows > 1000) throw new Error('分页上限：1–10 页、1–1000 行');
       if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(idField)) throw new Error('id_field 必须是响应中的稳定ID字段');
@@ -734,7 +736,7 @@ export function registerFuyunPrd(pi, Type, secretInput, connection = createPrdCo
   };
   pi.registerTool({
     name: 'fuyun_prd_query', label: 'Fuyun PRD 业务只读查询',
-    description: '使用 /prd-connect 连接的线上业务账号读取列表、表单及关联业务数据；独立于开发凭证。接口白名单及正确方法：' +
+    description: '使用 /prd-connect 连接的线上业务账号读取列表、表单、关联业务数据及操作/数据日志；独立于开发凭证。接口白名单及正确方法：' +
       [...READ_APIS].map(([path, method]) => `${method} ${path}`).join('；'),
     promptGuidelines: [
       '先通过用户提供的失败请求或本地调用链确定 viewCode/formCode、查询参数和业务标识，构造最小可重复查询。POST 传对象 query_payload；GET 参数放 endpoint。分页默认20，最多100。',

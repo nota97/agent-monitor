@@ -34,6 +34,44 @@ test('分页默认有界，子表 pageNo=0、重复/嵌套超限参数和方法�
   assert.throws(() => preparePrdRequest('https://example.com', { ...data, query_payload: {} }));
 });
 
+test('日志列表仅允许GET，cURL导入和查询保持筛选条件且分页有界', async t => {
+  for (const endpoint of ['/api/system/log/operationlog/list', '/api/system/dataLog/list']) {
+    const parsed = parsePrdCurl(`curl 'https://customer.example/gw3${endpoint}?keyWord=ORDER-123' -H 'X-Access-Token: synthetic-log-secret'`);
+    const request = preparePrdRequest(parsed.base, parsed.params);
+    assert.equal(request.method, 'GET');
+    assert.equal(request.url, `https://customer.example/gw3${endpoint}?keyWord=ORDER-123&pageSize=20&pageNo=1&lang=zh_CN`);
+    for (const suffix of ['pageSize=101', 'pageSize=0', 'pageNo=0', 'pageSize=5&pageSize=999']) {
+      assert.throws(() => preparePrdRequest(parsed.base, { endpoint: `${endpoint}?${suffix}` }));
+    }
+    for (const method of ['POST', 'PUT', 'DELETE']) {
+      assert.throws(() => preparePrdRequest(parsed.base, { endpoint, method, query_payload: {} }), /白名单/);
+    }
+    for (const path of [endpoint.replace('/list', '/delete'), endpoint + '/extra', endpoint.toLowerCase().replace('/list', '/List')]) {
+      assert.throws(() => preparePrdRequest(parsed.base, { endpoint: path }), /白名单/);
+    }
+    const seen = [];
+    const connection = createPrdConnection(async (url, options) => {
+      seen.push({ url: new URL(url), options });
+      const number = Number(new URL(url).searchParams.get('pageNo'));
+      return jsonResponse({ success: true, result: { records: [{ id: `log-${number}`, token: 'hidden' }], total: 2, current: number, size: 1 } });
+    });
+    connection.connect(parsed.base, parsed.token, owner, { ...parsed.params, endpoint: parsed.params.endpoint + '&pageSize=1' });
+    const result = await connection.paginate({ replay_id: 'original' }, { max_pages: 2, max_rows: 2 }, owner);
+    t.after(() => rmSync(dirname(result.evidence_path), { recursive: true, force: true }));
+    assert.equal(result.complete, true);
+    assert.equal(result.collected, 2);
+    assert.deepEqual(seen.map(item => item.url.searchParams.get('pageNo')), ['1', '2']);
+    for (const item of seen) {
+      assert.equal(item.url.pathname, '/gw3' + endpoint);
+      assert.equal(item.url.searchParams.get('keyWord'), 'ORDER-123');
+      assert.equal(item.options.method, 'GET');
+      assert.equal(item.options.body, undefined);
+      assert.equal(item.options.headers['X-Access-Token'], parsed.token);
+    }
+    assert(!readFileSync(result.evidence_path, 'utf8').includes('hidden'));
+  }
+});
+
 test('写接口、管理接口、SQL、CS、跨站及路径混淆不能绕过白名单', () => {
   for (const endpoint of ['/api/eform/engine/formEngine/saveData', '/api/eform/manage/actAppView/list',
     '/api/system/dict/refleshCache', '/api/eform/engine/formEngine/getDataBySql', '/api/cs/orders/list',

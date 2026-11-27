@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
-import { REVIEWER_ENABLED_ENV, WORK_MODE_ENV } from "../extensions/workbench-contract.mjs";
+import contract, { REVIEWER_ENABLED_ENV, WORK_MODE_ENV } from "../extensions/workbench-contract.mjs";
 import { conditionalPolicyPath, buildWorkbenchGuidance } from "../extensions/workbench-guidance.mjs";
 import { reviewMethod, verificationPolicy } from "../extensions/workbench-verification.mjs";
 
@@ -12,6 +12,29 @@ const loaderPath = path.resolve(path.dirname(process.execPath), "../lib/node_mod
 const { loadExtensions } = await import(pathToFileURL(loaderPath));
 const cwd = fileURLToPath(new URL("..", import.meta.url));
 const extensionPath = fileURLToPath(new URL("../extensions/workbench-gate.ts", import.meta.url));
+
+test("实际 tool_call 拦截后端浮云副本，当前任务 evidence 和后端实现可正常写入", async t => {
+	const key = contract.env.work_package;
+	const previous = process.env[key];
+	const packagePath = "/workspace/project/work/RM-123-demo";
+	process.env[key] = packagePath;
+	t.after(() => {
+		if (previous === undefined) delete process.env[key];
+		else process.env[key] = previous;
+	});
+	const { extensions, errors } = await loadExtensions([extensionPath], cwd);
+	assert.deepEqual(errors, []);
+	const [handler] = extensions[0].handlers.get("tool_call");
+	const ctx = { cwd: "/workspace/project", sessionManager: { getBranch: () => [] } };
+	const blocked = await handler({ toolName: "write", input: { path: "backend/db/fuyun/form.json" } }, ctx);
+	assert.equal(blocked.block, true);
+	assert.match(blocked.reason, /evidence/);
+	const scriptBlocked = await handler({ toolName: "bash", input: { command: "python3 -c \"from pathlib import Path; Path('backend/db/fuyun/form.json').write_text('{}')\"" } }, ctx);
+	assert.equal(scriptBlocked.block, true);
+	for (const target of [`${packagePath}/evidence/db/fuyun/form.json`, "backend/src/main/resources/settings.json", "backend/db/liquibase/change.sql"]) {
+		assert.equal(await handler({ toolName: "write", input: { path: target } }, ctx), undefined);
+	}
+});
 
 test("实际扩展仅注入当前模式和角色规则，专项线索通过实际事件传入", async t => {
 	const saved = { ...process.env };

@@ -4,11 +4,41 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { investigationMutationReason, reviewerDisabledReason } from "../extensions/workbench-gate-policy.mjs";
+import { fuyunArtifactWriteReason, investigationMutationReason, reviewerDisabledReason } from "../extensions/workbench-gate-policy.mjs";
 import { commandConfirmationReason, writeConfirmationReason } from "../extensions/execution-safety.mjs";
 import { formatScoutEvidence } from "../extensions/workbench-scout-format.mjs";
 
 const cwd = "/workspace/project";
+
+test("浮云配置副本写入 db/fuyun 时提示改用任务 evidence，读和清理不受影响", () => {
+	for (const toolName of ["write", "edit"]) {
+		for (const target of ["backend/db/fuyun/form.json", "/workspace/project/backend/db/fuyun/before-save.js", "db/other/../fuyun/check.sql"]) {
+			assert.match(fuyunArtifactWriteReason(toolName, { path: target }, cwd), /当前任务工作包.*evidence/);
+		}
+	}
+	assert.match(fuyunArtifactWriteReason("write", { file_path: "db/fuyun/view.json" }, cwd), /evidence/);
+	for (const target of ["work/RM-123/evidence/form.json", "backend/src/main/resources/settings.json", "backend/db/liquibase/change.sql", "backend/src/test/resources/example.json"]) {
+		assert.equal(fuyunArtifactWriteReason("write", { path: target }, cwd), undefined);
+	}
+	assert.equal(fuyunArtifactWriteReason("read", { path: "db/fuyun/form.json" }, cwd), undefined);
+	assert.equal(fuyunArtifactWriteReason("bash", { command: "rm db/fuyun/form.json" }, cwd), undefined);
+});
+
+test("历史 Python 落盘、shell 复制及重定向不能新建后端浮云副本", () => {
+	for (const command of [
+		"python3 - <<'PY'\nfrom pathlib import Path\nr=Path('backend/db/fuyun/demo');r.mkdir(parents=True,exist_ok=True)\n(r/'form.json').write_text('{}')\nPY",
+		"cp work/RM-123/evidence/form.json backend/db/fuyun/form.json",
+		"mkdir -p backend/db/fuyun/demo",
+		"echo '{}' > backend/db/fuyun/form.json",
+	]) assert.match(fuyunArtifactWriteReason("bash", { command }, cwd), /evidence/);
+	for (const command of [
+		"cat backend/db/fuyun/form.json",
+		"rg --files backend/db/fuyun",
+		"mv backend/db/fuyun/form.json work/RM-123/evidence/form.json",
+		"cp backend/db/fuyun/form.json work/RM-123/evidence/form.json",
+		"python3 - <<'PY'\nfrom pathlib import Path\nPath('work/RM-123/evidence/form.json').write_text('{}')\nPY",
+	]) assert.equal(fuyunArtifactWriteReason("bash", { command }, cwd), undefined);
+});
 
 test("普通清理命令不要求确认", () => {
 	assert.equal(commandConfirmationReason("rm -f /tmp/generated.gradle"), undefined);

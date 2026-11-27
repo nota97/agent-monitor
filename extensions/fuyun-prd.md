@@ -1,6 +1,11 @@
 # PRD 只读排查
 
-线上查询始终使用用户 `/prd-connect` 提供的业务身份，接口和方法由 `fuyun-prd.mjs` 的 `READ_APIS` 固定校验。新增采集和本地证据处理不扩大白名单。操作历史、部署版本由有权限人员提供脱敏 JSON 后离线导入。
+线上查询始终使用用户 `/prd-connect` 提供的业务身份，接口和方法由 `fuyun-prd.mjs` 的 `READ_APIS` 固定校验。新增采集和本地证据处理不扩大白名单。操作日志和数据日志允许通过以下 GET 接口查询，筛选参数放在 URL，默认 pageNo=1、pageSize=20，每页最多100条：
+
+- `/api/system/log/operationlog/list`
+- `/api/system/dataLog/list`
+
+两个接口均支持 cURL 导入、原请求重放、批量及有界分页；自动分页要求响应符合下文的 `result.records/total` 契约，实际权限由业务账号决定。其他操作历史、部署版本仍可由有权限人员提供脱敏 JSON 后离线导入。
 
 ## 连接与复现
 
