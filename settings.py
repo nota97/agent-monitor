@@ -62,6 +62,7 @@ class WorkbenchConfig(BaseModel):
     codex_bin: str = "codex"
     codex_node_bin: str | None = None
     codex_escalation_timeout_seconds: int = 900
+    codex_turn_timeout_seconds: float = Field(default=900, gt=0)
     execution_escalation_enabled: bool = True
     execution_escalation_provider: str = "dces-gpt"
     execution_escalation_model: str = "gpt-6-astra"

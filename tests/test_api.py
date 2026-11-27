@@ -28,8 +28,8 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20261123-fresh-handoff" in page.text
-    assert "workbench.css?v=20261123-change-rounds" in page.text
+    assert "workbench.js?v=20261127-codex-conversation" in page.text
+    assert "workbench.css?v=20261127-codex-conversation" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
     assert 'id="createFromTemplate"' in page.text
@@ -37,7 +37,8 @@ def test_workbench_page_and_snapshot():
     assert 'name="project_type"' in page.text
     assert 'name="module_key"' in page.text
     assert 'name="mode"' in page.text
-    assert 'name="executor"' not in page.text
+    assert 'name="executor"' in page.text
+    assert '<option value="codex">Codex</option>' in page.text
     assert "填写 Redmine 编号时作为补充说明" in page.text
     assert "用户补充说明" in script.text
     assert "event.currentTarget.reset" not in script.text

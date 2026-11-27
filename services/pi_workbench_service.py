@@ -12,10 +12,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import desc, update
+from sqlalchemy import desc
 
 from contracts import CONTRACT, CONTRACT_PATH
 from database.session import SessionLocal
+from services.agent_workbench_service import claim_queued_work_item as _claim_queued_work_item
 from services.task_result_service import RESULT_FILE, record_task_result, task_result_summary
 from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
@@ -23,7 +24,7 @@ from services.codex_scout_service import run_review_escalation as run_codex_esca
 from services.fuyun_verification_service import record_race_requirements, record_verification
 from services.knowledge_capture_service import CAPTURE_RESULT_PREFIX, raw_material_paths, verify_capture_result
 from services.timing_service import delivery_call, delivery_files_state, tool_outcome
-from services.workbench_service import ACTIVE_PROJECT_STATUSES, add_event, archive_stale_work_packages, backfill_acceptance_matrix, build_task_prompt, ensure_work_package, execution_escalation, finish_git_delivery, new_id, pending_git_delivery, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
+from services.workbench_service import add_event, backfill_acceptance_matrix, build_task_prompt, ensure_work_package, execution_escalation, finish_git_delivery, new_id, pending_git_delivery, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
 from settings import BASE_DIR, get_settings
 from services.workbench_service import latest_review_escalation_context, pending_review_diagnosis
 
@@ -375,14 +376,6 @@ def _record_review_baseline(db, item: WorkItem, project: Project) -> dict:
     count = len(baseline["repositories"])
     add_event(db, item.id, "review_baseline", f"已记录 {count} 个嵌套 Git 仓库的执行前基线", baseline)
     return baseline
-
-
-def _claim_queued_work_item(db, item_id: str) -> bool:
-    return db.execute(
-        update(WorkItem)
-        .where(WorkItem.id == item_id, WorkItem.status == "queued")
-        .values(status="running", error=None)
-    ).rowcount == 1
 
 
 def _clip(text: str, limit: int) -> str:
@@ -1576,6 +1569,8 @@ def send_work_item_supplement(item_id: str, message: str) -> None:
         item = db.get(WorkItem, item_id)
         if item is None:
             raise ValueError("任务不存在")
+        if work_item_executor(item) != "pi":
+            raise ValueError("该任务请使用对话发送消息")
         if item.status != "running":
             raise ValueError("只有执行中的任务可以补充信息")
         prompt = f"用户补充信息：\n{supplement}\n\n请结合当前任务继续执行，并在后续验证中考虑这条补充信息。"
@@ -1769,6 +1764,8 @@ def restart_pi_in_new_session(item_id: str) -> None:
         item = db.get(WorkItem, item_id)
         if item is None:
             raise ValueError("任务不存在")
+        if work_item_executor(item) != "pi":
+            raise ValueError("该任务不支持 Pi 会话操作")
         if item.status not in {"running", "blocked", "review", "failed"}:
             raise ValueError("当前状态不能在新会话中重启任务")
         with _runtime_lock:
@@ -1816,8 +1813,8 @@ def retry_failed_item(item_id: str) -> None:
     db = SessionLocal()
     try:
         item = db.get(WorkItem, item_id)
-        if item is None or item.status != "failed":
-            raise ValueError("任务当前不能重试")
+        if item is None or item.status != "failed" or work_item_executor(item) != "pi":
+            raise ValueError("任务当前不能使用 Pi 重试")
         failure = item.error or "上轮执行未完成"
         continuation = f"上轮失败原因：{failure}\n先核对当前进度和已执行操作，再继续未完成部分。涉及 Git 交付时检查已创建的提交和远端状态，避免重复提交。"
         delivery = pending_git_delivery(db, item)
@@ -1839,117 +1836,11 @@ def retry_failed_item(item_id: str) -> None:
         db.close()
 
 
-class WorkbenchScheduler:
-    def __init__(self) -> None:
-        self.running = False
-        self.thread: threading.Thread | None = None
-        self.stop_event = threading.Event()
-        self._archive_sweep_at = 0.0
-
-    def start(self) -> None:
-        if self.running or not get_settings().workbench.enabled:
-            return
-        self._recover()
-        self.running = True
-        self.stop_event.clear()
-        self.thread = threading.Thread(target=self._loop, name="workbench-scheduler", daemon=True)
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.running = False
-        self.stop_event.set()
-        with _runtime_lock:
-            runtimes = list(_runtimes.values())
-        for runtime in runtimes:
-            runtime.shutdown()
-        if self.thread:
-            self.thread.join(timeout=3)
-        self.thread = None
-
-    def _recover(self) -> None:
-        db = SessionLocal()
-        try:
-            running_runs = db.query(ExecutionRun).filter(ExecutionRun.status == "running").all()
-            for run in running_runs:
-                run.status = "interrupted"
-                run.error = "工作台服务重启"
-                run.ended_at = now()
-            for item in db.query(WorkItem).filter(WorkItem.status == "running").all():
-                prior_recoveries = (
-                    db.query(ExecutionRun)
-                    .filter(
-                        ExecutionRun.work_item_id == item.id,
-                        ExecutionRun.status == "interrupted",
-                        ExecutionRun.error == "工作台服务重启",
-                    )
-                    .count()
-                )
-                if prior_recoveries >= 2:
-                    item.status = "blocked"
-                    item.error = "工作台连续恢复失败，已暂停自动重试，请人工检查后再启动。"
-                    item.next_prompt = "请检查工作台服务和当前 Pi 会话，确认环境稳定后再使用重试或新会话重启。"
-                    add_event(db, item.id, "recovery_blocked", "工作台连续恢复失败，已暂停自动派发", {"attempts": prior_recoveries})
-                    continue
-                item.status = "queued"
-                item.next_prompt = "工作台服务曾重启，请检查当前工作区后继续任务。"
-            db.commit()
-        finally:
-            db.close()
-
-    def _loop(self) -> None:
-        delay = max(0.5, get_settings().workbench.poll_seconds)
-        while self.running:
-            try:
-                self._dispatch()
-            except Exception:
-                logger.exception("Workbench scheduler failed")
-            if time.time() >= self._archive_sweep_at:
-                self._archive_sweep_at = time.time() + 86400
-                try:
-                    self._archive_sweep()
-                except Exception:
-                    logger.exception("Work package archive sweep failed")
-            if self.stop_event.wait(delay):
-                break
-
-    def _archive_sweep(self) -> None:
-        db = SessionLocal()
-        try:
-            archived = archive_stale_work_packages(db)
-            if archived:
-                logger.info("工作包证据归档完成: {} 个包压缩为 evidence.tar.gz", archived)
-        finally:
-            db.close()
-
-    def _dispatch(self) -> None:
-        db = SessionLocal()
-        try:
-            active_items = db.query(WorkItem).filter(WorkItem.status.in_(ACTIVE_PROJECT_STATUSES)).all()
-            candidates = (
-                db.query(WorkItem)
-                .filter(WorkItem.status == "queued")
-                .order_by(desc(WorkItem.priority), WorkItem.created_at)
-                .all()
-            )
-            selected: list[str] = []
-            for item in candidates:
-                if _has_module_conflict(item, active_items):
-                    continue
-                active_items.append(item)
-                selected.append(item.id)
-        finally:
-            db.close()
-        for item_id in selected:
-            start_work_item(item_id)
-
-
-def _has_module_conflict(candidate: WorkItem, active_items: list[WorkItem]) -> bool:
-    for active in active_items:
-        if active.project_id != candidate.project_id:
-            continue
-        if active.module_key is None or candidate.module_key is None or active.module_key == candidate.module_key:
-            return True
-    return False
+def shutdown_pi_runtimes() -> None:
+    with _runtime_lock:
+        runtimes = list(_runtimes.values())
+    for runtime in runtimes:
+        runtime.shutdown()
 
 
 def _notify(message: str, telegram: bool = False) -> None:
@@ -1981,6 +1872,3 @@ def _notify_macos(message: str) -> bool:
     except Exception:
         logger.exception("macOS notification failed")
         return False
-
-
-scheduler = WorkbenchScheduler()

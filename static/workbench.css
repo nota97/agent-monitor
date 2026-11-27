@@ -191,6 +191,10 @@ button { color: inherit; }
 .detail-section h3 { margin: 0 0 10px; color: var(--muted); font-size: 10px; letter-spacing: .07em; text-transform: uppercase; }
 .detail-description, .summary-box { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.65; }
 .summary-box { padding: 13px; border-radius: 11px; background: rgba(118,118,128,.07); }
+.conversation-session { color: var(--muted); overflow-wrap: anywhere; font-size: 12px; }
+.conversation-message { margin: 12px 0; font-size: 12px; }
+.conversation-message strong { display: block; margin-bottom: 5px; }
+#conversationForm textarea { margin-bottom: 8px; }
 .platform-changes { display: grid; gap: 12px; font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
 .platform-change-round + .platform-change-round { margin-top: 20px; }
 .platform-change-round h4 { margin: 0 0 10px; color: var(--blue); font-size: 12px; }

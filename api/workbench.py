@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from database.session import get_db
 from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
 from schemas import BlockerResponse, DeliveryPrepareRequest, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
+from services.agent_workbench_service import queue_conversation_message
 from services.delivery_service import prepare_delivery
 from services.task_result_service import RESULT_FILE, latest_task_result, load_task_result
 from services.knowledge_query_service import read_knowledge, search_knowledge, validate_knowledge_path
@@ -32,6 +33,7 @@ from services.workbench_service import (
     update_module_key,
     work_package_path,
 )
+from services.workbench_scheduler import EXECUTORS
 from settings import BASE_DIR
 
 
@@ -109,6 +111,41 @@ def work_item_detail(item_id: str, db: Session = Depends(get_db)) -> dict:
     data["events"] = item_events(db, item.id)
     data["timing"] = item_timing(db, item)
     return data
+
+
+@router.get("/api/workbench/items/{item_id}/conversation")
+def work_item_conversation(item_id: str, cursor: str | None = None, db: Session = Depends(get_db)) -> dict:
+    item = db.get(WorkItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    executor = EXECUTORS.get(item.executor)
+    if item.mode != "conversation" or executor is None or executor.history is None:
+        raise HTTPException(status_code=400, detail="该任务没有对话历史")
+    session_id = item.session_id
+    if not session_id:
+        return {"turns": [], "next_cursor": None}
+    db.close()
+    try:
+        return executor.history(session_id, cursor)
+    except (RuntimeError, OSError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=502, detail=f"无法读取 Agent 会话：{str(exc)[:500]}") from exc
+
+
+@router.post("/api/workbench/items/{item_id}/conversation")
+def send_conversation_message(item_id: str, payload: WorkItemSupplement, db: Session = Depends(get_db)) -> dict:
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="请填写消息")
+    if not queue_conversation_message(db, item_id, message):
+        item = db.get(WorkItem, item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if item.mode != "conversation":
+            raise HTTPException(status_code=400, detail="该任务不支持对话")
+        raise HTTPException(status_code=409, detail="当前已有轮次排队或运行")
+    add_event(db, item_id, "conversation_queued", "消息已加入队列")
+    db.commit()
+    return {"success": True}
 
 
 @router.get("/api/workbench/items/{item_id}/files")

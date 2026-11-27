@@ -37,14 +37,14 @@ REVIEW_IMAGE_DIR = BASE_DIR / "data" / "review-images"
 NEW_DEV_PROJECT_COMMAND = Path("/Users/gali/bin/new-dev-project")
 NEW_DEV_PROJECT_ROOT = Path("/Users/gali/JobProjects")
 _IMAGE_DATA_URL = re.compile(r"^data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$")
-WORK_ITEM_MODES = {"investigate", "change", "delivery"}
+WORK_ITEM_MODES = {"investigate", "change", "delivery", "conversation"}
 WORK_ITEM_MODE_LABELS = {
     "investigate": "探索排查",
     "change": "普通变更",
     "delivery": "正式交付",
+    "conversation": "对话",
 }
-WORK_ITEM_EXECUTORS = {"pi"}
-WORK_ITEM_EXECUTOR_LABELS = {"pi": "Pi"}
+WORK_ITEM_EXECUTOR_LABELS = {"pi": "Pi", "codex": "Codex"}
 
 
 def cleanup_review_images(db: Session, current: datetime | None = None) -> int:
@@ -169,7 +169,7 @@ def work_item_mode(item: WorkItem) -> str:
 
 
 def work_item_executor(item: WorkItem) -> str:
-    return item.executor if item.executor in WORK_ITEM_EXECUTORS else "pi"
+    return item.executor if item.executor in WORK_ITEM_EXECUTOR_LABELS else "pi"
 
 
 def _safe_work_package_segment(value: str) -> str:
@@ -621,6 +621,10 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
     if project is None or not project.active:
         raise ValueError("项目不存在或已停用")
 
+    conversation = payload.executor == "codex"
+    if conversation and (payload.redmine_issue_id or payload.mode or payload.module_key):
+        raise ValueError("Codex 对话使用本地项目和独立的执行方式")
+
     issue = None
     if payload.redmine_issue_id:
         duplicate = (
@@ -645,7 +649,9 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
     prompt = payload.prompt.strip() if payload.prompt else None
     if issue and payload.description.strip():
         prompt = payload.description.strip()
-    mode = payload.mode or ("delivery" if issue else "investigate")
+    if conversation and not (prompt or description):
+        raise ValueError("请填写首条消息")
+    mode = "conversation" if conversation else payload.mode or ("delivery" if issue else "investigate")
     if mode not in WORK_ITEM_MODES:
         raise ValueError("任务模式无效")
     item = WorkItem(
@@ -658,13 +664,14 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
         source_snapshot=json.dumps(issue, ensure_ascii=False) if issue else None,
         status="queued",
         mode=mode,
-        executor="pi",
-        reviewer_enabled=payload.reviewer_enabled,
+        executor=payload.executor,
+        reviewer_enabled=payload.reviewer_enabled and not conversation,
         priority=payload.priority,
         module_key=normalize_module_key(payload.module_key),
         prompt=prompt,
     )
-    item.acceptance_matrix = json.dumps(build_acceptance_matrix(item), ensure_ascii=False)
+    if not conversation:
+        item.acceptance_matrix = json.dumps(build_acceptance_matrix(item), ensure_ascii=False)
     db.add(item)
     # TaskEvent has only the foreign-key ID, so flush the parent before adding it.
     db.flush()

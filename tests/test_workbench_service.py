@@ -691,7 +691,7 @@ def test_completed_items_sort_by_completion_time_not_priority(tmp_path):
 
 
 def test_module_lock_only_conflicts_with_same_project_and_module():
-    from services.pi_workbench_service import _has_module_conflict
+    from services.workbench_scheduler import _has_module_conflict
 
     active = WorkItem(id="active", project_id=1, title="表单任务", status="review", module_key="出口制单")
     other_module = WorkItem(id="other", project_id=1, title="列表任务", status="queued", module_key="出口复运")
@@ -2121,7 +2121,7 @@ def test_start_work_item_reuses_existing_running_run(tmp_path, monkeypatch):
 
 
 def test_recover_pauses_repeated_service_restart_recovery(tmp_path, monkeypatch):
-    from services.pi_workbench_service import WorkbenchScheduler
+    from services.workbench_scheduler import WorkbenchScheduler
 
     factory = make_session_factory()
     db = factory()
@@ -2139,7 +2139,7 @@ def test_recover_pauses_repeated_service_restart_recovery(tmp_path, monkeypatch)
     db.commit()
     db.close()
 
-    monkeypatch.setattr("services.pi_workbench_service.SessionLocal", factory)
+    monkeypatch.setattr("services.workbench_scheduler.SessionLocal", factory)
     WorkbenchScheduler()._recover()
 
     db = factory()

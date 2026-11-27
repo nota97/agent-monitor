@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from api import logs, screenshot, status, wechat, workbench
 from database.session import SessionLocal, init_db
 from logger import logger
-from services.pi_workbench_service import scheduler
+from services.workbench_scheduler import scheduler
 from services.workbench_service import cleanup_review_images
 from settings import BASE_DIR
 

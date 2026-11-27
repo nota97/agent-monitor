@@ -16,6 +16,7 @@ const state = {
   boardRendered: false,
   expandedColumns: new Set(),
   detailSignature: null,
+  conversation: null,
 };
 let toastTimer;
 let reviewImages = [];
@@ -164,6 +165,9 @@ async function refresh({ quiet = false } = {}) {
     const editingDetail = $("#taskSheet")?.contains(document.activeElement)
       && document.activeElement.matches("input, textarea, select");
     if (state.currentItemId && !editingDetail) await openItem(state.currentItemId, true);
+    else if (editingDetail && state.conversation?.itemId === state.currentItemId) {
+      await refreshConversation(state.currentItemId);
+    }
   } catch (error) {
     if (!quiet) showToast(error.message, true);
   }
@@ -334,16 +338,31 @@ async function openItem(itemId, quiet = false) {
       item.review?.id,
       item.events?.[0]?.id,
     ]);
-    if (quiet && detailSignature === state.detailSignature) return;
+    if (quiet && detailSignature === state.detailSignature) {
+      if (item.mode === "conversation") await refreshConversation(itemId);
+      return;
+    }
     const sheet = $("#taskSheet");
     const scrollTop = quiet ? sheet.scrollTop : 0;
     state.currentItemId = itemId;
     state.detailSignature = detailSignature;
+    const draft = state.conversation?.itemId === itemId ? $("#conversationInput")?.value : "";
     $("#taskDetail").innerHTML = detailHtml(item);
+    if (item.mode === "conversation") {
+      if (state.conversation?.itemId !== itemId) {
+        state.conversation = { itemId, latest: [], older: [], cursor: null, loadedOlder: false, inFlight: false };
+      }
+      const input = $("#conversationInput");
+      if (input && draft) input.value = draft;
+      renderConversation();
+    } else {
+      state.conversation = null;
+    }
     sheet.classList.add("open");
     sheet.setAttribute("aria-hidden", "false");
     sheet.scrollTop = scrollTop;
     $("#sheetBackdrop").classList.remove("hidden");
+    if (item.mode === "conversation") await refreshConversation(itemId);
   } catch (error) {
     if (!quiet) showToast(error.message, true);
   }
@@ -377,7 +396,98 @@ function platformChangeHtml(change) {
   </article>`;
 }
 
+function conversationDetailHtml(item) {
+  const active = ["queued", "running"].includes(item.status);
+  const status = item.status === "done" ? "可继续对话" : statusLabel(item.status);
+  return `<header class="detail-head">
+    <div class="detail-head-copy"><small>${escapeHtml(item.executor_label)} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${status}</p></div>
+    <button class="icon-button" data-sheet-close>×</button>
+  </header>
+  <section class="detail-section">
+    <h3>对话</h3>
+    ${item.session_id ? `<p class="conversation-session">Codex 会话 <code>${escapeHtml(item.session_id)}</code></p>` : ""}
+    <div id="conversationHistory"></div>
+    ${item.error ? `<p class="knowledge-warning" role="status">${escapeHtml(item.error)}</p>` : ""}
+    ${active ? '<p class="conversation-session" role="status">当前轮次正在排队或执行。</p>' : `<form id="conversationForm" data-item-id="${escapeHtml(item.id)}">
+      <label for="conversationInput">继续对话</label>
+      <textarea id="conversationInput" rows="4" maxlength="20000" required></textarea>
+      <button class="button primary" type="submit">发送</button>
+    </form>`}
+  </section>`;
+}
+
+async function refreshConversation(itemId, older = false) {
+  const conversation = state.conversation;
+  if (conversation?.itemId !== itemId || conversation.inFlight || (older && !conversation.cursor)) return;
+  conversation.inFlight = true;
+  try {
+    const cursor = older ? `?cursor=${encodeURIComponent(conversation.cursor)}` : "";
+    const data = await request(`/api/workbench/items/${itemId}/conversation${cursor}`);
+    if (state.conversation !== conversation || state.currentItemId !== itemId) return;
+    if (older) {
+      conversation.older.push(...data.turns);
+      conversation.loadedOlder = true;
+      conversation.cursor = data.next_cursor;
+    } else {
+      if (conversation.loadedOlder) conversation.older.unshift(...conversation.latest);
+      conversation.latest = data.turns;
+      if (!conversation.loadedOlder) conversation.cursor = data.next_cursor;
+    }
+    conversation.error = "";
+  } catch (error) {
+    conversation.error = error.message;
+  } finally {
+    conversation.inFlight = false;
+    if (state.conversation === conversation && state.currentItemId === itemId) renderConversation();
+  }
+}
+
+function renderConversation() {
+  const container = $("#conversationHistory");
+  const conversation = state.conversation;
+  if (!container || !conversation) return;
+  const turns = new Map();
+  for (const turn of [...conversation.older].reverse()) turns.set(turn.id, turn);
+  for (const turn of [...conversation.latest].reverse()) {
+    turns.delete(turn.id);
+    turns.set(turn.id, turn);
+  }
+  if (conversation.loadedOlder) {
+    const latestIds = new Set(conversation.latest.map(turn => turn.id));
+    conversation.older = [...turns.values()].reverse().filter(turn => !latestIds.has(turn.id));
+  }
+  const messages = [...turns.values()].flatMap(turn => turn.messages);
+  const markup = `${conversation.cursor ? '<button type="button" class="runtime-button" data-conversation-older>加载更早消息</button>' : ""}
+    ${conversation.error ? `<p class="knowledge-warning" role="status">${escapeHtml(conversation.error)}</p>` : ""}
+    ${messages.map(message => `<article class="conversation-message">
+      <strong>${message.role === "user" ? "你" : "Codex"}</strong>
+      <div class="summary-box">${escapeHtml(message.text)}</div>
+    </article>`).join("")}`;
+  if (container.dataset.rendered === markup) return;
+  container.innerHTML = markup;
+  container.dataset.rendered = markup;
+}
+
+async function sendConversationMessage(form) {
+  const itemId = form.dataset.itemId;
+  const input = $("#conversationInput");
+  const button = form.querySelector("button");
+  button.disabled = true;
+  try {
+    await request(`/api/workbench/items/${itemId}/conversation`, {
+      method: "POST", body: JSON.stringify({ message: input.value }),
+    });
+    input.value = "";
+    await openItem(itemId, true);
+    await refresh();
+  } catch (error) {
+    showToast(error.message, true);
+    button.disabled = false;
+  }
+}
+
 function detailHtml(item) {
+  if (item.mode === "conversation") return conversationDetailHtml(item);
   const source = item.external_id ? `REDMINE #${item.external_id}` : "LOCAL TASK";
   const events = (item.events || []).filter(event => !["model_response", "tool_finished"].includes(event.kind));
   const visibleEvents = events.slice(0, 8);
@@ -590,6 +700,7 @@ function openDialog(id) {
     const mode = $("#taskMode");
     if (mode) mode.dataset.touched = "";
     updateTaskModeDefault();
+    updateTaskExecutorFields();
   }
   clearFormError(dialog.querySelector("form"));
   dialog.showModal();
@@ -617,6 +728,19 @@ function updateTaskModeDefault() {
   const mode = $("#taskMode");
   if (!issue || !mode || mode.dataset.touched) return;
   mode.value = issue.value ? "delivery" : "investigate";
+}
+
+function updateTaskExecutorFields() {
+  const conversation = $("#taskExecutor").value === "codex";
+  for (const field of $$("[data-pi-field]")) {
+    field.classList.toggle("hidden", conversation);
+    field.querySelector("input, select").disabled = conversation;
+  }
+  for (const hint of $$("[data-pi-hint]")) hint.classList.toggle("hidden", conversation);
+  $("#taskTitleLabel").textContent = conversation ? "会话标题" : "本地任务标题";
+  $("#taskDescriptionLabel").textContent = conversation ? "首条消息" : "任务说明";
+  $('#taskForm [name="title"]').required = conversation;
+  $('#taskForm [name="description"]').required = conversation;
 }
 
 async function submitProject(event) {
@@ -662,17 +786,18 @@ async function submitTask(event) {
   data.project_id = Number(data.project_id);
   data.priority = Number(data.priority);
   data.redmine_issue_id = data.redmine_issue_id ? Number(data.redmine_issue_id) : null;
-  data.module_key = data.module_key.trim() || null;
+  data.module_key = data.module_key?.trim() || null;
   clearFormError(form);
   submitButton.disabled = true;
   submitButton.textContent = data.redmine_issue_id ? "读取工单中…" : "添加中…";
   try {
-    await request("/api/workbench/items", { method: "POST", body: JSON.stringify(data) });
+    const item = await request("/api/workbench/items", { method: "POST", body: JSON.stringify(data) });
     form.reset();
     $("#taskMode").dataset.touched = "";
     dialog.close();
-    showToast("任务已加入队列，Pi 将自动领取");
+    showToast(`任务已加入队列，${item.executor_label || "Pi"} 将自动领取`);
     await refresh();
+    if (item.mode === "conversation") await openItem(item.id);
   } catch (error) {
     showFormError(form, error.message);
   } finally {
@@ -784,6 +909,7 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (event.target.closest("[data-conversation-older]")) return refreshConversation(state.currentItemId, true);
   const card = event.target.closest("[data-item]");
   if (card) return openItem(card.dataset.item);
   const columnToggle = event.target.closest("[data-column-toggle]");
@@ -856,6 +982,7 @@ document.addEventListener("dragend", clearProjectDragState);
 
 document.addEventListener("change", (event) => {
   if (event.target.id === "createFromTemplate") updateProjectFormMode();
+  if (event.target.id === "taskExecutor") updateTaskExecutorFields();
   if (event.target.id === "reviewImageInput") addReviewImages(event.target.files || []);
   if (event.target.id === "resolveRedmine") {
     const hours = $("#resolutionHours");
@@ -884,6 +1011,11 @@ document.addEventListener("paste", (event) => {
   addReviewImages(images);
 });
 
+$("#taskDetail").addEventListener("submit", (event) => {
+  if (event.target.id !== "conversationForm") return;
+  event.preventDefault();
+  sendConversationMessage(event.target);
+});
 $("#projectForm").addEventListener("submit", submitProject);
 $("#taskForm").addEventListener("submit", submitTask);
 $$('dialog').forEach((dialog) => dialog.addEventListener("click", (event) => {

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Agent Workbench</title>
-  <link rel="stylesheet" href="/static/workbench.css?v=20261123-change-rounds">
+  <link rel="stylesheet" href="/static/workbench.css?v=20261127-codex-conversation">
 </head>
 <body>
   <div class="wallpaper" aria-hidden="true"></div>
@@ -111,21 +111,22 @@
     <form id="taskForm">
       <div class="modal-head"><div><small>NEW WORK ITEM</small><h2>添加待办任务</h2></div><button type="button" class="icon-button" data-close>×</button></div>
       <label>所属项目<input id="selectedTaskProject" class="hidden" readonly><select name="project_id" id="taskProject" required></select></label>
+      <label>Agent<select id="taskExecutor" name="executor"><option value="pi" selected>Pi</option><option value="codex">Codex</option></select></label>
       <div class="split-fields">
-        <label>Redmine 编号 <small>可选</small><input name="redmine_issue_id" type="number" min="1"></label>
+        <label data-pi-field>Redmine 编号 <small>可选</small><input name="redmine_issue_id" type="number" min="1"></label>
         <label>优先级<select name="priority"><option value="80">高</option><option value="50" selected>普通</option><option value="20">低</option></select></label>
       </div>
-      <label>执行方式<select id="taskMode" name="mode"><option value="investigate" selected>探索排查（只读，完成后直接归档）</option><option value="change">普通变更（保留 Git 基线并人工复核）</option><option value="delivery">正式交付（完整工作包与复核）</option></select></label>
-      <label>独立 Reviewer<select name="reviewer_enabled"><option value="true" selected>启用（默认）</option><option value="false">关闭（仅主 Agent 自检）</option></select><small>与执行方式独立；关闭后仍需人工验收，探索排查按原流程直接归档。</small></label>
-      <label>模块锁 <small>Fuyun 建议填写；留空则独占整个项目</small><input name="module_key" maxlength="160"></label>
-      <label>本地任务标题 <small>填写 Redmine 编号时可留空</small><input name="title" maxlength="300"></label>
-      <label>任务说明 <small>填写 Redmine 编号时作为补充说明</small><textarea name="description" rows="5"></textarea></label>
+      <label data-pi-field>执行方式<select id="taskMode" name="mode"><option value="investigate" selected>探索排查（只读，完成后直接归档）</option><option value="change">普通变更（保留 Git 基线并人工复核）</option><option value="delivery">正式交付（完整工作包与复核）</option></select></label>
+      <label data-pi-field>独立 Reviewer<select name="reviewer_enabled"><option value="true" selected>启用（默认）</option><option value="false">关闭（仅主 Agent 自检）</option></select><small>与执行方式独立；关闭后仍需人工验收，探索排查按原流程直接归档。</small></label>
+      <label data-pi-field>模块锁 <small>Fuyun 建议填写；留空则独占整个项目</small><input name="module_key" maxlength="160"></label>
+      <label><span id="taskTitleLabel">本地任务标题</span> <small data-pi-hint>填写 Redmine 编号时可留空</small><input name="title" maxlength="300"></label>
+      <label><span id="taskDescriptionLabel">任务说明</span> <small data-pi-hint>填写 Redmine 编号时作为补充说明</small><textarea name="description" rows="5" maxlength="20000"></textarea></label>
       <p class="form-error" role="alert"></p>
       <div class="modal-actions"><button type="button" class="button secondary" data-close>取消</button><button class="button primary">加入队列</button></div>
     </form>
   </dialog>
 
   <div id="toast" class="toast" role="status"></div>
-  <script src="/static/workbench.js?v=20261123-fresh-handoff" defer></script>
+  <script src="/static/workbench.js?v=20261127-codex-conversation" defer></script>
 </body>
 </html>

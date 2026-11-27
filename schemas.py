@@ -104,7 +104,7 @@ class WorkItemCreate(BaseModel):
     project_id: int
     redmine_issue_id: int | None = Field(default=None, ge=1)
     mode: Literal["investigate", "change", "delivery"] | None = None
-    executor: Literal["pi"] = "pi"
+    executor: Literal["pi", "codex"] = "pi"
     reviewer_enabled: bool = True
     title: str | None = Field(default=None, max_length=300)
     description: str = Field(default="", max_length=20000)
