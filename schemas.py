@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AgentStatus(BaseModel):
@@ -113,6 +113,23 @@ class WorkItemCreate(BaseModel):
     prompt: str | None = Field(default=None, max_length=20000)
 
 
+class WorkItemImportEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(min_length=1, max_length=20000)
+    prompt: str = Field(min_length=1, max_length=20000)
+    mode: Literal["investigate", "change", "delivery"] = "change"
+
+
+class WorkItemImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: int = Field(gt=0)
+    batch_key: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    items: list[WorkItemImportEntry] = Field(min_length=1, max_length=100)
+
+
 class WorkItemModuleUpdate(BaseModel):
     module_key: str | None = Field(default=None, max_length=160)
 
@@ -124,6 +141,10 @@ class BlockerResponse(BaseModel):
 
 class WorkItemSupplement(BaseModel):
     message: str = Field(min_length=1, max_length=20000)
+
+
+class ConversationComplete(BaseModel):
+    review_updated_at: datetime
 
 
 class KnowledgeSearchRequest(BaseModel):

@@ -238,7 +238,7 @@ export default function workbenchGate(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "prepare_delivery",
 		label: "校验并生成交付材料",
-		description: "合并差量 updates，校验并生成报告/结果JSON/验收矩阵。requirements 按预置 id、platform_changes 按 target、acceptance 按层 id 合并，runtime/report 按字段合并，未传项保留。自动带入本轮当前行为版本的 verification_records/reviewer，并同步 runtime 验收层。report 各写一两句，关闭 Reviewer 时补 standards/spec。校验失败不落盘，修正后重传本次更新；check_only 仅预览，内容未变复用已有结果。",
+		description: "合并差量 updates，校验并生成报告/结果JSON/验收矩阵。requirements 按预置 id、platform_changes 按 target、acceptance 按层 id 合并，runtime/report 按字段合并。平台对象由本轮快照差异自动补入，手填未覆盖对象或业务说明即可。自动带入本轮当前行为版本的 verification_records/reviewer，并同步 runtime 验收层。改动说明可复用已填需求结论，关闭 Reviewer 时补 standards/spec。校验失败不落盘，修正后重传本次更新；check_only 仅预览，内容未变复用已有结果。",
 		parameters: Type.Object({
 			check_only: Type.Optional(Type.Boolean()),
 			updates: Type.Optional(Type.Object({

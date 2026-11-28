@@ -12,7 +12,7 @@ from services.agent_workbench_service import AgentExecutor, ConversationExecutor
 from services.codex_app_server import CodexAppServer
 from services.pi_workbench_service import shutdown_pi_runtimes, start_work_item
 from services.workbench_service import (
-    ACTIVE_PROJECT_STATUSES, add_event, archive_stale_work_packages, work_item_executor, work_item_mode,
+    add_event, archive_stale_work_packages, project_lock_filter, work_item_executor, work_item_mode,
 )
 from settings import get_settings
 
@@ -113,7 +113,7 @@ class WorkbenchScheduler:
     def _dispatch(self) -> None:
         db = SessionLocal()
         try:
-            active_items = db.query(WorkItem).filter(WorkItem.status.in_(ACTIVE_PROJECT_STATUSES)).all()
+            active_items = db.query(WorkItem).filter(project_lock_filter()).all()
             candidates = (
                 db.query(WorkItem)
                 .filter(WorkItem.status == "queued")

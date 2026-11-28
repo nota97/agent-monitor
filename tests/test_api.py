@@ -28,8 +28,8 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20261127-codex-conversation" in page.text
-    assert "workbench.css?v=20261127-codex-conversation" in page.text
+    assert "workbench.js?v=20261128-module-lock" in page.text
+    assert "workbench.css?v=20261128-toolbar-center" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text
     assert 'id="createFromTemplate"' in page.text
@@ -80,7 +80,7 @@ def test_workbench_page_and_snapshot():
     assert script.text.index("${actionHtml(item)}") < script.text.index("? completionReportHtml(item)")
     assert script.text.index("? completionReportHtml(item)") < script.text.index("任务说明")
     assert script.text.index("执行记录") < script.text.index("${sessionHtml(item)}")
-    assert script.text.index("${sessionHtml(item)}") < script.text.index("${moduleHtml(item)}")
+    assert "${sessionHtml(item)}\n  ${moduleHtml(item)}" in script.text
 
 
 def test_workbench_rejects_non_local_client():

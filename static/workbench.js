@@ -292,14 +292,20 @@ function renderBoard() {
 function taskCard(item, index) {
   const source = item.external_id ? `Redmine #${item.external_id}` : "本地任务";
   const sourceClass = item.external_id ? "" : "local";
+  const executor = item.executor || "pi";
   const live = item.status === "running" ? '<span class="live-dot"></span>' : "";
   const description = item.error || item.description || item.result_summary || "等待 Agent 处理";
   const sessionId = item.session_id || "待分配";
-  const reportRefresh = ["review", "done"].includes(item.status) && item.session_id
+  const reportRefresh = executor === "pi" && ["review", "done"].includes(item.status) && item.session_id
     ? `<button type="button" class="card-refresh" data-report-refresh="${item.id}" aria-label="刷新 Agent 报告" title="刷新 Agent 报告"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 3v5h-5"/></svg></button>`
     : "";
   return `<article class="task-card" data-item="${item.id}" style="--order:${index || 0}">
-    <div class="task-meta"><span class="source-pill ${sourceClass}">${source}</span><span class="source-pill local">${escapeHtml(item.mode_label || item.mode)}</span><span class="source-pill local">${escapeHtml(item.executor_label || item.executor || "Pi")}</span><i class="priority-mark ${item.priority >= 80 ? "high" : ""}"></i></div>
+    <div class="task-meta">
+      <span class="source-pill ${sourceClass}">${source}</span>
+      <span class="source-pill local">${escapeHtml(item.mode_label || item.mode)}</span>
+      <span class="source-pill local" data-executor="${escapeHtml(executor)}">${escapeHtml(item.executor_label || item.executor || "Pi")}</span>
+      <i class="priority-mark ${item.priority >= 80 ? "high" : ""}"></i>
+    </div>
     <h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(description)}</p>
     <div class="card-session"><span>session</span><code title="${escapeHtml(sessionId)}">${escapeHtml(sessionId)}</code></div>
     <footer class="card-foot">${live}<b>${escapeHtml(item.project_name)}</b><time>${relativeTime(item.updated_at)}</time>${reportRefresh}</footer>
@@ -380,12 +386,13 @@ function platformChangesHtml(item) {
 }
 
 function platformChangeHtml(change) {
+  const snapshots = change.snapshot_diffs || [];
   return `<article class="platform-change">
     <div class="platform-change-head"><strong>${escapeHtml(change.name)}</strong><span>${escapeHtml(change.status)}</span></div>
     <p>平台编码：<code>${escapeHtml(change.code || "未记录")}</code></p>
-    <p>本轮改动：${escapeHtml(change.description || change.properties.find(property => property.label === "本轮改动")?.value || "未单独记录，展开查看详情")}</p>
+    ${change.description || !snapshots.length ? `<p>本轮改动：${escapeHtml(change.description || change.properties.find(property => property.label === "本轮改动")?.value || "未单独记录，展开查看详情")}</p>` : ""}
     ${change.code_path ? `<p>修改位置：<code>${escapeHtml(change.code_path)}</code></p>` : ""}
-    ${change.code_before || change.code_after ? `<div class="platform-code-change"><p>修改前</p><pre><code>${escapeHtml(change.code_before || "（空）")}</code></pre><p>修改后</p><pre><code>${escapeHtml(change.code_after || "（空）")}</code></pre></div>` : ""}
+    ${snapshots.length ? snapshots.map(platformSnapshotHtml).join("") : change.code_before || change.code_after ? `<div class="platform-code-change"><p>修改前</p><pre><code>${escapeHtml(change.code_before || "（空）")}</code></pre><p>修改后</p><pre><code>${escapeHtml(change.code_after || "（空）")}</code></pre></div>` : ""}
     <details><summary>查看详情</summary>
     <div class="platform-change-target">${escapeHtml(change.target)}</div>
     ${change.properties.length ? `<dl>${change.properties.map(property => `<dt>${escapeHtml(property.label)}</dt><dd>${escapeHtml(property.value)}</dd>`).join("")}</dl>` : ""}
@@ -396,11 +403,24 @@ function platformChangeHtml(change) {
   </article>`;
 }
 
+function platformSnapshotHtml(snapshot) {
+  const label = `配置快照差异 · ${snapshot.instance}`;
+  if (!snapshot.lines.length) return `<p>快照无配置差异 · ${escapeHtml(snapshot.instance)}</p>`;
+  const lines = snapshot.lines.map(line => {
+    const kind = line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "context";
+    return `<span class="snapshot-${kind}">${escapeHtml(line)}</span>`;
+  });
+  return `<details class="platform-code-change"><summary>${escapeHtml(label)}</summary>
+    <pre class="platform-snapshot"><code>${lines.join("\n")}</code></pre>${snapshot.truncated ? "<p>差异预览已截断</p>" : ""}</details>`;
+}
+
 function conversationDetailHtml(item) {
   const active = ["queued", "running"].includes(item.status);
-  const status = item.status === "done" ? "可继续对话" : statusLabel(item.status);
+  const approval = item.status === "review"
+    ? `<button class="button secondary" type="button" data-conversation-complete="${escapeHtml(item.id)}" data-review-updated-at="${escapeHtml(item.updated_at)}">确认完成</button>`
+    : "";
   return `<header class="detail-head">
-    <div class="detail-head-copy"><small>${escapeHtml(item.executor_label)} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${status}</p></div>
+    <div class="detail-head-copy"><small>${escapeHtml(item.executor_label)} · ${escapeHtml(item.project_name)}</small><h2>${escapeHtml(item.title)}</h2><p>${statusLabel(item.status)}</p></div>
     <button class="icon-button" data-sheet-close>×</button>
   </header>
   <section class="detail-section">
@@ -411,9 +431,10 @@ function conversationDetailHtml(item) {
     ${active ? '<p class="conversation-session" role="status">当前轮次正在排队或执行。</p>' : `<form id="conversationForm" data-item-id="${escapeHtml(item.id)}">
       <label for="conversationInput">继续对话</label>
       <textarea id="conversationInput" rows="4" maxlength="20000" required></textarea>
-      <button class="button primary" type="submit">发送</button>
+      <div class="action-row"><button class="button primary" type="submit">发送</button>${approval}</div>
     </form>`}
-  </section>`;
+  </section>
+  ${moduleHtml(item)}`;
 }
 
 async function refreshConversation(itemId, older = false) {
@@ -821,7 +842,14 @@ function clearFormError(form) {
 }
 
 async function handleAction(target) {
-  if (target.dataset.supplement) {
+  if (target.dataset.conversationComplete) {
+    await request(`/api/workbench/items/${target.dataset.conversationComplete}/conversation/complete`, {
+      method: "POST", body: JSON.stringify({ review_updated_at: target.dataset.reviewUpdatedAt }),
+    });
+    showToast("任务已完成");
+    await refresh();
+    return;
+  } else if (target.dataset.supplement) {
     const message = $("#workItemSupplement")?.value.trim();
     if (!message) throw new Error("请先填写补充信息");
     await request(`/api/workbench/items/${target.dataset.supplement}/supplement`, { method: "POST", body: JSON.stringify({ message }) });
@@ -935,7 +963,7 @@ document.addEventListener("click", async (event) => {
     renderBoard();
     return;
   }
-  const action = event.target.closest("[data-module], [data-pi-action], [data-supplement], [data-blocker], [data-review], [data-redmine-retry], [data-retry]");
+  const action = event.target.closest("[data-conversation-complete], [data-module], [data-pi-action], [data-supplement], [data-blocker], [data-review], [data-redmine-retry], [data-retry]");
   if (action) {
     if (action.dataset.piAction === "restart" && !window.confirm("将中止当前操作并复用原 session_id 重启 Pi，确认继续？")) return;
     if (action.dataset.piAction === "new-session" && !window.confirm("将结束当前会话并开启新会话，保留工作区、原需求和反馈，自动携带精简改动经验。确认继续？")) return;

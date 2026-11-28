@@ -35,12 +35,25 @@ def _add_work_item_reviewer_enabled(connection: Connection) -> None:
         connection.exec_driver_sql("ALTER TABLE work_items ADD COLUMN reviewer_enabled BOOLEAN NOT NULL DEFAULT 1")
 
 
+def _review_auto_completed_codex_items(connection: Connection) -> None:
+    connection.exec_driver_sql("""
+        UPDATE work_items
+        SET status = 'review', completed_at = NULL
+        WHERE executor = 'codex' AND mode = 'conversation' AND status = 'done'
+          AND NOT EXISTS (
+              SELECT 1 FROM task_events
+              WHERE work_item_id = work_items.id AND kind = 'conversation_completed'
+          )
+    """)
+
+
 MIGRATIONS = [
     (1, _add_work_item_module_key),
     (2, _add_work_item_mode_and_package_path),
     (3, _add_work_item_acceptance_matrix),
     (4, _add_work_item_executor),
     (5, _add_work_item_reviewer_enabled),
+    (6, _review_auto_completed_codex_items),
 ]
 
 

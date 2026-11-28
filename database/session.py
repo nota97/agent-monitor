@@ -44,7 +44,7 @@ def get_db() -> Generator[Session, None, None]:
 def init_db() -> None:
     from models.audit import Audit  # noqa: F401
     from models.task import Task  # noqa: F401
-    from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem  # noqa: F401
+    from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem, WorkItemImportReceipt  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
     if is_sqlite:

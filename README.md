@@ -35,9 +35,13 @@ Git 提交默认关闭；勾选后由原任务 Agent 继续执行提交并推送
 
 工作台页面和 API 首版仅允许本机访问；跨设备访问需要后续增加令牌认证。
 
+### 从 Codex 导入任务
+
+拆好需求后，在 Codex 中说「把这几条建到工作台的『项目名』项目」即可调用 `$workbench-import`。确认后的任务整批入 Pi 队列，工作台回传各条任务编号。批量入口 `POST /api/workbench/items/import` 接收 `project_id`、`batch_key` 和 `items`，同一批重试会返回原回执。
+
 ### Codex 对话
 
-添加待办任务时选择 Codex，填写所属项目、会话标题和首条消息。每个任务绑定一个本机原生 Codex 会话，执行完成后可在任务详情继续发送消息，也可在 Codex 桌面历史中按标题找到同一会话。工作台定时读取 Codex 历史，显示两端已写入的消息。
+添加待办任务时选择 Codex，填写所属项目、会话标题和首条消息。每个任务绑定一个本机原生 Codex 会话，也可在 Codex 桌面历史中按标题找到。工作台发起的每轮执行成功后进入「待复核」，点击「确认完成」后进入「已完成」。这两种状态下都可在原会话发送消息，新一轮成功后再次进入「待复核」。工作台定时读取 Codex 历史，显示两端已写入的消息。
 
 工作台通过同一系统用户的 Codex App Server 启动轮次，工作目录使用所选项目，采用 Codex 的 `workspace-write` 权限。待执行和运行中的对话沿用项目队列，工作台每个任务同时只接收一轮。请在上一轮结束后切换客户端继续。Codex 可执行文件沿用 `workbench.codex_bin`，每轮超时可通过 `workbench.codex_turn_timeout_seconds` 设置，默认 900 秒。
 
@@ -60,6 +64,8 @@ Git 提交默认关闭；勾选后由原任务 Agent 继续执行提交并推送
 矩阵只引用已有证据，缺失的报告和矩阵由系统生成；说明缺项保留提示，不为矩阵额外扩测；无需手动读回 JSON 逐字段检查，通过且内容未变不重复调用。报告全文由程序维护，内容变化只更新 JSON；工作台收尾补入本轮、当前行为版本的 Standards/Spec，并将同一结果卡片用于任务摘要，避免状态重复维护。最终回复只给必要待办和工作包位置。普通变更按需使用，不增加三件套强制要求。
 
 Agent 收尾优先一次调用 `prepare_delivery(updates=...)`：requirements 按预置 id、platform_changes 按 target、acceptance 按层 id 合并，runtime/report 按字段合并，未传内容保留，无需重写需求原文或整份 JSON。工具自动带入本轮当前行为版本的 `fuyun_verify` 记录到 `verification_records`、独立复核结论到 `reviewer`，并同步 runtime 验收层；业务覆盖和待办仍由 Agent 判断，局部检查不会自动提升业务状态。行为版本及真实失败取证仍在变更时及时登记。校验失败不写文件，修正后须重传本次更新；`check_only` 可预览更新但不保存，已完成任务只允许检查现有结果。
+
+本轮存在通过回读的浮云配置快照差异时，工具自动补入 `platform_changes` 的对象、可识别的编码和版本及证据引用。Agent 只需补充未覆盖对象和业务说明。`report.change` 为空时，报告取已有需求改动结论。
 
 命令行也可调用同一入口：
 
@@ -110,7 +116,7 @@ python3 scripts/verify_fuyun.py --project-root /Users/gali/JobProjects/hcp --tar
 
 普通变更和正式交付还会预置 `任务结果.json`：按原需求编号保存入口、实际对象、改动、验证状态和证据，驳回反馈追加为新条目。Agent 保留系统预置的 `id`、`requirement`，补齐 `entry`、`target`、`change` 后标记 `covered`；不适用时说明依据。reviewer 前置检查会拦截未覆盖条目；任务收尾及刷新报告时校验任务身份和需求完整性，将结果写入任务事件。校验不通过会显示问题并保留人工复核入口。
 
-`platform_changes` 按 `target=类型:ID` 跨轮合并，记录名称、版本、改动、`applied/reverted` 和本工作包 `evidence/` 内的审计文件，平台卡片优先展示入库对象，旧任务兼容 Markdown 摘要。`runtime` 独立记录开发环境业务验证状态与方式；配置回读、离线测试不能填业务通过，尚未实跑显示“待开发环境业务验证（不阻塞）”。`pending`/有依据的 `n/a` 只产生软提醒，不阻塞复核、任务完成或收尾；真实功能失败仍需按 Spec 处理。服务端校验的是记录完整性与证据文件存在性，业务事实仍需 Agent 和人工复核。
+`platform_changes` 按 `target=类型:ID` 跨轮合并，记录名称、版本、改动、`applied/reverted` 和本工作包 `evidence/` 内的审计文件。Pi 受控配置写入通过同对象回读后会保存快照对，工作台把实际配置差异随审计事件入库并按轮展示。Agent 的改动说明可作为补充，缺少快照对时沿用入库明细或历史 Markdown 摘要。`runtime` 独立记录开发环境业务验证状态与方式；配置回读、离线测试不能填业务通过，尚未实跑显示“待开发环境业务验证（不阻塞）”。`pending`/有依据的 `n/a` 只产生软提醒，不阻塞复核、任务完成或收尾；真实功能失败仍需按 Spec 处理。服务端校验的是记录完整性与证据文件存在性，业务事实仍需 Agent 和人工复核。
 
 reviewer 的超时、失败与有效复核分别记录。有效复核须返回固定契约：`STANDARDS_STATUS=pass|block`、`SPEC_STATUS=pass|block`、`RUNTIME_STATUS=passed|pending|failed|n/a`、`BLOCKERS=...`、`REVIEW_STATUS=completed`；完成标记表示检查结束，仍可包含阻断项。`runtime=pending/n/a` 不得单独驳回任务，真实功能失败、需求遗漏和证据契约错误仍按阻断项处理。超时或失败不占成功复核额度，最多允许两次失败/中断恢复；累计两次后停止继续并转人工。超时会提示主 Agent 缩小上下文重试，会话恢复时悬挂尝试记为失败。失败输出保留阶段结论，修复复核聚焦阻断项和受影响链路。Pi 全局扩展或 reviewer 定义更新后，新进程加载新配置，已有会话须重新加载。
 

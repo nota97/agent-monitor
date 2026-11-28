@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import ContextManager, Protocol
 
@@ -32,8 +33,21 @@ def claim_queued_work_item(db, item_id: str) -> bool:
 def queue_conversation_message(db, item_id: str, message: str) -> bool:
     return db.execute(
         update(WorkItem)
-        .where(WorkItem.id == item_id, WorkItem.mode == "conversation", WorkItem.status.in_(("done", "failed")))
+        .where(WorkItem.id == item_id, WorkItem.mode == "conversation", WorkItem.status.in_(("review", "done", "failed")))
         .values(status="queued", next_prompt=message, error=None, completed_at=None)
+    ).rowcount == 1
+
+
+def complete_conversation(db, item_id: str, review_updated_at: datetime) -> bool:
+    return db.execute(
+        update(WorkItem)
+        .where(
+            WorkItem.id == item_id,
+            WorkItem.mode == "conversation",
+            WorkItem.status == "review",
+            WorkItem.updated_at == review_updated_at,
+        )
+        .values(status="done", completed_at=now())
     ).rowcount == 1
 
 
@@ -133,12 +147,15 @@ class ConversationExecutor:
                 run.final_text = text or None
                 run.error = error
                 run.ended_at = timestamp
-            item.status = "done" if status == "success" else "failed"
-            item.completed_at = timestamp if status == "success" else None
+            item.status = "review" if status == "success" else "failed"
+            item.completed_at = None
             item.error = error
             if text:
                 item.result_summary = text
-            add_event(db, item_id, status, error or "Agent 已回复", {"run_id": run.id if run else None})
+            if status == "success":
+                add_event(db, item_id, "review_ready", "Agent 已回复，等待你的复核", {"run_id": run_id})
+            else:
+                add_event(db, item_id, status, error or "Agent 轮次未完成", {"run_id": run.id if run else None})
             db.commit()
 
     def read_history(self, session_id: str, cursor: str | None) -> dict:

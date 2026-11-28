@@ -85,15 +85,11 @@ button { color: inherit; }
 .status-light { width: 9px; height: 9px; border: 2px solid rgba(48,180,110,.22); border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(48,180,110,.12); }
 
 .main-area { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }
-.toolbar { display: grid; grid-template-columns: 120px 1fr auto; align-items: center; min-height: 64px; padding: 0 22px; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.3); }
-.traffic-lights { display: flex; gap: 8px; }
-.traffic-lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08), inset 0 1px 1px rgba(255,255,255,.5); }
-.traffic-lights i:nth-child(2) { background: #febc2e; }
-.traffic-lights i:nth-child(3) { background: #28c840; }
-.toolbar-title { display: flex; justify-content: center; gap: 6px; font-size: 12px; }
+.toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; min-height: 64px; padding: 0 22px; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.3); }
+.toolbar-title { grid-column: 2; display: flex; justify-content: center; gap: 6px; font-size: 12px; }
 .toolbar-title span { color: var(--faint); }
 .toolbar-title b { font-weight: 600; }
-.toolbar-actions { display: flex; gap: 8px; }
+.toolbar-actions { grid-column: 3; justify-self: end; display: flex; gap: 8px; }
 .button { min-height: 34px; padding: 0 14px; border: 0; border-radius: 9px; cursor: pointer; font-size: 12px; font-weight: 650; transition: transform .15s ease, background .15s ease, box-shadow .15s ease; }
 .button:hover { transform: translateY(-1px); }
 .button:active { transform: translateY(0); }
@@ -136,6 +132,8 @@ button { color: inherit; }
 .source-pill, .state-pill { padding: 3px 6px; border-radius: 6px; font-size: 9px; font-weight: 700; }
 .source-pill { color: var(--blue-deep); background: rgba(0,122,255,.09); }
 .source-pill.local { color: #636366; background: rgba(99,99,102,.1); }
+.source-pill[data-executor="codex"] { color: #592a99; background: #efe4fd; }
+.source-pill[data-executor="pi"] { color: #075747; background: #dcf5ec; }
 .priority-mark { margin-left: auto; width: 6px; height: 6px; border-radius: 50%; background: #c7c7cc; }
 .priority-mark.high { background: var(--red); box-shadow: 0 0 0 3px rgba(255,69,58,.1); }
 .card-refresh { display: grid; width: 22px; height: 22px; flex: 0 0 22px; margin: -3px -3px -3px 5px; padding: 0; place-items: center; border: 0; border-radius: 5px; color: var(--faint); background: transparent; cursor: pointer; line-height: 1; transition: color .15s ease, background .15s ease; }
@@ -211,6 +209,9 @@ button { color: inherit; }
 .platform-change summary { cursor: pointer; color: var(--blue); }
 .platform-change ul { margin: 8px 0 0; padding-left: 18px; }
 .platform-code-change pre { margin: 6px 0 12px; padding: 10px; border-radius: 6px; background: rgba(118,118,128,.07); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.platform-snapshot { max-height: 360px; overflow: auto; }
+.platform-snapshot .snapshot-added { color: var(--green); }
+.platform-snapshot .snapshot-removed { color: var(--red); }
 .knowledge-metrics { margin: 0 0 8px; color: var(--muted); }
 .knowledge-warning { margin: 0 0 8px; color: var(--red); font-weight: 600; }
 .report-markdown > :first-child { margin-top: 0; }
@@ -321,7 +322,8 @@ input[type="color"] { width: 55px; height: 35px; padding: 3px; }
   .nav-item { width: auto; flex: 0 0 auto; }
   .sidebar-section, .sidebar-status { display: none; }
   .toolbar { position: sticky; z-index: 5; top: 0; grid-template-columns: 1fr auto; min-height: 58px; padding: 0 15px; backdrop-filter: blur(24px); }
-  .traffic-lights, .toolbar-title, .button.secondary { display: none; }
+  .toolbar-title, .button.secondary { display: none; }
+  .toolbar-actions { grid-column: 1; justify-self: start; }
   .content { padding: 23px 15px 28px; overflow: visible; }
   .overview { align-items: stretch; flex-direction: column; gap: 12px; }
   .metric-strip { overflow-x: auto; }

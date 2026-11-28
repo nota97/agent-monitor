@@ -87,7 +87,7 @@ def test_reviewer_result_is_projected_from_pi_contract(text, is_error, status, m
 
 
 @pytest.mark.parametrize(("message", "kind", "target", "audit_path"), [
-    ("[Fuyun 写入完成] table:123；审计：/tmp/audit.md", "fuyun_write_completed", "table:123", "/tmp/audit.md"),
+    ("[Fuyun 写入完成] table:123；审计：/tmp/my work/audit.md", "fuyun_write_completed", "table:123", "/tmp/my work/audit.md"),
     ("[Fuyun 创建待回读] form:456；审计：/tmp/create.md", "fuyun_create_pending", "form:456", "/tmp/create.md"),
     ("[Fuyun 回读通过] table:789", "fuyun_readback_completed", "table:789", None),
 ])

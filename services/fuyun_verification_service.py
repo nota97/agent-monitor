@@ -10,6 +10,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from models.workbench import Blocker, ExecutionRun, TaskEvent, WorkItem
+from services.fuyun_snapshot_service import SNAPSHOT_PAIR_SUFFIX
 
 
 def _evidence_json(package: Path, filename: str, expected_hash: str | None = None) -> tuple[dict, str]:
@@ -398,7 +399,7 @@ def verification_issues(db: Session, item_id: str, run_id: str | None, result: d
             # 原生写入审计的时间代表配置写入；报告、说明等普通证据更新不使验证失效。
             for name in re.split(r"[;；\n]+", change.get("evidence", "")):
                 path = (package / name.strip()).resolve()
-                if path.name.endswith("-审计.md") and path.is_relative_to(package.resolve()) and path.is_file():
+                if path.name.endswith(("-审计.md", SNAPSHOT_PAIR_SUFFIX)) and path.is_relative_to(package.resolve()) and path.is_file():
                     changed_at = max(changed_at, path.stat().st_mtime * 1000)
         covered = any(check.get("view_code") == code and check["completed_at"] >= changed_at for check in basic)
         if code and not covered:

@@ -44,7 +44,12 @@ test('真实Pi：单次/批量只登记；验证自动消费；竞态失败后�
   const { extensions, errors } = await loadExtensions(['/Users/gali/.pi/agent/extensions/gali-workflow.ts'], root, undefined, runtime);
   assert.deepEqual(errors, []);
   const tools = extensions[0].tools;
-  const run = (name, params) => tools.get(name).definition.execute('test', params, undefined, undefined, { cwd: root });
+  const notifications = [];
+  const run = (name, params) => tools.get(name).definition.execute('test', params, undefined, undefined, {
+    cwd: root, ui: { notify: message => notifications.push(message), setStatus() {} },
+  });
+  const pairs = () => fs.readdirSync(evidence).filter(name => name.endsWith('.snapshots.json'))
+    .map(name => JSON.parse(fs.readFileSync(join(evidence, name), 'utf8')));
   const item = id => ({ target: `form:${id}`, snapshot_endpoint: `/api/eform/manage/actAppForm/queryById?id=${id}`,
     write_endpoint: '/api/eform/manage/actAppForm/edit', payload: JSON.stringify({ id, afterLoad: 'new' }),
     verify_assertions: '{"result.afterLoad":"new"}' });
@@ -53,6 +58,9 @@ test('真实Pi：单次/批量只登记；验证自动消费；竞态失败后�
   fs.writeFileSync(join(evidence, 'batch.json'), JSON.stringify({ version: 1, base_url: base, items: [item('67890')] }));
   const batch = await run('fuyun_batch_apply', { manifest_path: join(evidence, 'batch.json') });
   assert.equal(batch.details.fuyun_race_requirements.length, 1);
+  assert.deepEqual(pairs().map(({ target, before, after }) => [target, before.afterLoad, after.afterLoad]).sort(),
+    [['form:12345', 'old', 'new'], ['form:67890', 'old', 'new']]);
+  assert.equal(notifications.filter(message => /^\[Fuyun 写入完成\].*；审计：/.test(message)).length, 2);
   const registry = () => JSON.parse(fs.readFileSync(join(evidence, 'fuyun-race-requirements.json')));
   assert.equal(registry().requirements.length, 2);
   assert(registry().requirements.every(row => row.result.status === 'pending'));
@@ -79,8 +87,11 @@ test('真实Pi：单次/批量只登记；验证自动消费；竞态失败后�
   // 竞态失败不持有配置锁：下一次配置修复能执行，故意使字段断言失败制造回读 pending。
   const repair = { ...item('12345'), payload:'{"id":"12345","afterLoad":"fixed"}', verify_assertions:'{"result.afterLoad":"wrong"}' };
   await run('fuyun_write', { base_url:base, ...repair });
+  assert.equal(pairs().length, 2);
   const pending = await run('fuyun_verify_pending', { base_url:base, ...repair, verify_assertions:'{"result.afterLoad":"fixed"}' });
   assert.match(pending.content[0].text, /回读通过/);
+  assert.deepEqual(pairs().filter(pair => pair.after.afterLoad === 'fixed').map(pair => pair.before.afterLoad), ['new']);
+  assert(notifications.some(message => /^\[Fuyun 回读通过\].*；审计：/.test(message)));
   assert.equal(registry().requirements.find(r => r.target === 'form:12345').known_failed, true);
   assert.equal(entries.at(-1)[1], null, '配置pending已解除');
   configure();

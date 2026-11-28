@@ -14,8 +14,9 @@ from api.workbench import router
 from database.session import Base, get_db
 from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
 from services.delivery_service import BEGIN, COMPACT, prepare_delivery
+from services.fuyun_snapshot_service import SNAPSHOT_PAIR_SUFFIX, snapshot_diff
 from services.task_result_service import RESULT_FILE
-from services.workbench_service import ensure_work_package
+from services.workbench_service import add_event, ensure_work_package
 
 
 @pytest.fixture
@@ -62,6 +63,53 @@ def test_preparation_archives_old_narrative_is_idempotent_and_keeps_runtime_pend
     assert before == {p.name: p.read_bytes() for p in package.iterdir() if p.is_file()}
     assert (package / "完成报告.md").read_text().count(BEGIN) == 1
     assert len(list((package / "evidence").glob("report-before-compact-*.md"))) == 1
+
+
+def _record_snapshot(db, item, package, name, target, before, after, run_id="run"):
+    audit = package / "evidence" / f"{name}-审计.md"
+    pair = audit.with_suffix(SNAPSHOT_PAIR_SUFFIX)
+    pair.write_text(json.dumps({"version": 1, "target": target, "instance": "https://test.invalid",
+                                "before": before, "after": after}), encoding="utf-8")
+    add_event(db, item.id, "fuyun_write_completed", "审计", {
+        "run_id": run_id, "target": target, "audit_path": str(audit),
+        "snapshot_diff": snapshot_diff(package, str(audit), target),
+    })
+    db.flush()
+    return pair.relative_to(package).as_posix()
+
+
+def test_delivery_fills_platform_changes_from_current_snapshots(delivery):
+    db, project, item, package, _ = delivery
+    before = {"id": "123", "formName": "保存表单", "formCode": "saveForm", "modifyVersion": 3, "formModel": {"label": "旧"}}
+    middle = {**before, "modifyVersion": 4, "formModel": {"label": "中间"}}
+    after = {**middle, "modifyVersion": 5, "formModel": {"label": "新"}}
+    first = _record_snapshot(db, item, package, "first", "form:123", before, middle)
+    second = _record_snapshot(db, item, package, "second", "form:123", middle, after)
+    _record_snapshot(db, item, package, "old", "form:456", {"id": "456"}, {"id": "456", "label": "old"}, "old-run")
+    _record_snapshot(db, item, package, "noop", "form:789", {"id": "789"}, {"id": "789", "updateTime": 8})
+    path = package / RESULT_FILE
+    original = path.read_bytes()
+    updates = {"platform_changes": [{"target": "form:123", "change": "改了保存按钮的提示"}]}
+    assert prepare_delivery(db, item, project, "run", updates=updates, check_only=True)["valid"]
+    assert path.read_bytes() == original
+    assert prepare_delivery(db, item, project, "run", updates=updates)["valid"]
+    result = json.loads(path.read_text())
+    change, = result["platform_changes"]
+    assert change["name"] == "保存表单" and change["code"] == "saveForm"
+    assert change["change"] == "改了保存按钮的提示"
+    assert (change["version_before"], change["version_after"]) == ("3", "5")
+    assert change["evidence"].split(";") == [first, second]
+    assert result["runtime"]["status"] == "pending"
+    assert prepare_delivery(db, item, project, "run")["generated"] == []
+
+
+def test_snapshot_view_still_requires_basic_business_query(delivery):
+    db, project, item, package, _ = delivery
+    before = {"id": "456", "viewCode": "orders", "viewVersion": 1}
+    _record_snapshot(db, item, package, "view", "view:456", before, {**before, "viewVersion": 2})
+    checked = prepare_delivery(db, item, project, "run", check_only=True)
+    assert not checked["valid"]
+    assert any("列表 orders 缺少本轮业务账号基础查询" in issue for issue in checked["issues"])
 
 
 def test_reviewer_updates_both_axes_but_other_run_is_not_reused(delivery):

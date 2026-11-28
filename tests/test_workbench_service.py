@@ -435,6 +435,53 @@ def test_fuyun_changes_group_actual_deltas_by_rejection_round_latest_first(tmp_p
     db.close()
 
 
+def test_fuyun_snapshot_diffs_show_verified_writes_without_agent_results(tmp_path, monkeypatch):
+    from services.pi_workbench_service import PiRuntime
+
+    session_factory = make_session_factory()
+    db = session_factory()
+    monkeypatch.setattr("services.pi_workbench_service.SessionLocal", session_factory)
+    package = tmp_path / "work" / "task"
+    evidence = package / "evidence"
+    evidence.mkdir(parents=True)
+    project = Project(id=1, name="snapshots", repo_path=str(tmp_path))
+    item = WorkItem(id="snapshots", project_id=1, title="表单", work_package_path=str(package))
+    run = ExecutionRun(id="run", work_item_id=item.id, session_id="session", prompt="调整配置")
+    db.add_all([project, item, run])
+    db.commit()
+    runtime = PiRuntime(item.id, run.id, project, "session", "write", work_package_path=str(package))
+
+    def record(name, kind, target="form:123", directory=evidence, run_id=run.id):
+        before = {"id": "123", "formModel": '{"label":"旧值","updateRule":"旧规则"}', "password": "old-password", "updateTime": 1}
+        after = {"id": "123", "formModel": '{"updateRule":"新规则","label":"旧值"}', "password": "new-password", "updateTime": 2}
+        (directory / f"{name}.snapshots.json").write_text(json.dumps({
+            "version": 1, "target": "form:123", "instance": "https://test.invalid", "before": before, "after": after,
+        }), encoding="utf-8")
+        runtime._event(kind, "审计", {"run_id": run_id, "target": target, "audit_path": str(directory / f"{name}.md")})
+
+    record("first", "fuyun_write_completed")
+    record("first", "fuyun_write_completed")
+    record("pending", "fuyun_write_pending")
+    record("other-target", "fuyun_write_completed", target="form:789")
+    record("other-run", "fuyun_write_completed", run_id="unrelated")
+    record("outside", "fuyun_write_completed", directory=tmp_path)
+    record("second", "fuyun_readback_completed")
+    for file in evidence.iterdir():
+        file.unlink()
+    evidence.rmdir()
+
+    groups = item_dict(db, item)["fuyun_change_rounds"]
+    assert len(groups) == 1
+    change, = groups[0]["changes"]
+    assert change["target"] == "form:123"
+    assert len(change["snapshot_diffs"]) == 2
+    lines = "\n".join(change["snapshot_diffs"][0]["lines"])
+    assert '-    "updateRule": "旧规则"' in lines
+    assert '+    "updateRule": "新规则"' in lines
+    assert 'updateTime' not in lines and 'old-password' not in lines and 'new-password' not in lines
+    db.close()
+
+
 def test_fuyun_change_summary_prefers_work_package_report(tmp_path):
     from services.workbench_service import extract_fuyun_change_summary_for_item
 

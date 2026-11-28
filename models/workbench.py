@@ -57,6 +57,14 @@ class WorkItem(Base):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class WorkItemImportReceipt(Base):
+    __tablename__ = "work_item_import_receipts"
+
+    batch_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    items_json: Mapped[str] = mapped_column(Text)
+
+
 class ExecutionRun(Base):
     __tablename__ = "execution_runs"
 

@@ -11,9 +11,11 @@ from sqlalchemy.orm import Session
 
 from contracts import CONTRACT
 from models.workbench import ExecutionRun, Review, TaskEvent, WorkItem
+from services.fuyun_snapshot_service import SNAPSHOT_EVENT_KINDS, read_snapshot_pair
 from services.fuyun_verification_service import sample_unavailable_dispositions, verification_corrections, verification_issues
 
 RESULT_FILE = CONTRACT["work_package"]["result_file"]
+_PLATFORM_TARGET_PATTERN = r"^[A-Za-z][A-Za-z0-9_]*:[^\s:]+$"
 
 
 class RequirementResult(BaseModel):
@@ -28,7 +30,7 @@ class RequirementResult(BaseModel):
 
 
 class PlatformChange(BaseModel):
-    target: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]*:[^\s:]+$")
+    target: str = Field(pattern=_PLATFORM_TARGET_PATTERN)
     name: str = Field(min_length=1)
     change: str = Field(min_length=1)
     code: str = ""
@@ -129,12 +131,62 @@ def _merge_result_updates(result: dict, updates: dict) -> dict:
     return result
 
 
+_SNAPSHOT_CHANGE = "配置已回读，前后差异见快照"
+_SNAPSHOT_FIELDS = {
+    "form": ("formName", "formCode", ("modifyVersion", "formVersion")),
+    "view": ("viewName", "viewCode", ("viewVersion", "modifyVersion")),
+    "table": ("tableDesc", "tableName", ()),
+    "object": ("objName", "objCode", ()),
+}
+
+
+def _fill_snapshot_changes(db: Session, item: WorkItem, package: Path, payload: dict, run_id: str | None) -> None:
+    rows = payload.get("platform_changes", [])
+    if not run_id or not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return
+    snapshots = {}
+    events = db.query(TaskEvent).filter(TaskEvent.work_item_id == item.id, TaskEvent.kind.in_(SNAPSHOT_EVENT_KINDS)).order_by(TaskEvent.id)
+    for event in events:
+        audit = json.loads(event.payload or "{}")
+        target, audit_path = audit.get("target"), audit.get("audit_path")
+        if audit.get("run_id") != run_id or not (audit.get("snapshot_diff") or {}).get("lines"):
+            continue
+        if not isinstance(target, str) or not re.fullmatch(_PLATFORM_TARGET_PATTERN, target):
+            continue
+        if isinstance(audit_path, str) and (capture := read_snapshot_pair(package, audit_path, target)):
+            snapshots.setdefault(target, {})[str(capture[0])] = capture[1]
+
+    by_target = {row.get("target"): row for row in rows if isinstance(row.get("target"), str)}
+    for target, captures in snapshots.items():
+        if len({pair["instance"] for pair in captures.values()}) != 1:
+            continue
+        before = next(iter(captures.values()))["before"]
+        after = next(reversed(captures.values()))["after"]
+        name_key, code_key, version_keys = _SNAPSHOT_FIELDS.get(target.split(":", 1)[0], ("", "", ()))
+        version_key = next((key for key in version_keys if key in before and key in after), "")
+        values = {"name": after.get(name_key), "code": after.get(code_key),
+                  "version_before": before.get(version_key), "version_after": after.get(version_key)}
+        row = by_target.get(target)
+        if row is None:
+            row = {"target": target}
+            rows.append(row)
+        auto = row.get("change") == _SNAPSHOT_CHANGE
+        for field, value in values.items():
+            if type(value) in (str, int) and str(value).strip() and (not row.get(field) or auto):
+                row[field] = str(value).strip()
+        row.setdefault("name", target)
+        row.setdefault("change", _SNAPSHOT_CHANGE)
+        evidence = row.get("evidence") or ""
+        if isinstance(evidence, str):
+            paths = [path.strip() for path in re.split(r"[;；\n]+", evidence) if path.strip()]
+            row["evidence"] = ";".join(dict.fromkeys([*paths, *captures]))
+    if snapshots:
+        payload["platform_changes"] = rows
+
+
 def _fill_recorded_evidence(db: Session, item: WorkItem, result: dict, run_id: str | None) -> None:
     from services.workbench_service import latest_reviewer_snapshot
 
-    if run_id is None:
-        run = db.query(ExecutionRun).filter_by(work_item_id=item.id).order_by(ExecutionRun.started_at.desc()).first()
-        run_id = run.id if run else None
     records = []
     corrections = verification_corrections(db, item.id, run_id, Path(item.work_package_path) if item.work_package_path else None)
     dispositions = sample_unavailable_dispositions(db, item.id, run_id, Path(item.work_package_path) if item.work_package_path else None)
@@ -428,6 +480,10 @@ def load_task_result(db: Session, item: WorkItem, package: Path, *, updates: dic
     payload = json.loads(path.read_text(encoding="utf-8"))
     if updates:
         payload = _merge_result_updates(payload, updates)
+    if run_id is None:
+        run = db.query(ExecutionRun).filter_by(work_item_id=item.id).order_by(ExecutionRun.started_at.desc()).first()
+        run_id = run.id if run else None
+    _fill_snapshot_changes(db, item, package, payload, run_id)
     normalized, notes = _normalize_result_payload(payload, package)
     result = TaskResult.model_validate(normalized).model_dump()
     if result["work_item_id"] != item.id:

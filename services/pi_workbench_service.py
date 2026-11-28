@@ -21,6 +21,7 @@ from services.task_result_service import RESULT_FILE, record_task_result, task_r
 from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
 from services.codex_scout_service import run_review_escalation as run_codex_escalation_diagnosis
+from services.fuyun_snapshot_service import SNAPSHOT_EVENT_KINDS, snapshot_diff
 from services.fuyun_verification_service import record_race_requirements, record_verification
 from services.knowledge_capture_service import CAPTURE_RESULT_PREFIX, raw_material_paths, verify_capture_result
 from services.timing_service import delivery_call, delivery_files_state, tool_outcome
@@ -826,7 +827,7 @@ class PiRuntime:
                     if match:
                         label, detail = match.groups()
                         target = detail.split("；", 1)[0].split(maxsplit=1)[0] if detail.strip() else ""
-                        audit = re.search(r"审计：([^\s。；]+)", detail)
+                        audit = re.search(r"；审计：(.+)$", detail)
                         kinds = {
                             "写入完成": "fuyun_write_completed",
                             "写入待回读": "fuyun_write_pending",
@@ -997,6 +998,12 @@ class PiRuntime:
             db.close()
 
     def _event(self, kind: str, message: str, payload: dict | None = None) -> None:
+        if kind in SNAPSHOT_EVENT_KINDS and self.work_package_path and payload:
+            audit_path, target = payload.get("audit_path"), payload.get("target")
+            if audit_path and target:
+                diff = snapshot_diff(Path(self.work_package_path), audit_path, target)
+                if diff is not None:
+                    payload = {**payload, "snapshot_diff": diff}
         db = SessionLocal()
         try:
             if kind == "fuyun_verification":

@@ -67,16 +67,37 @@ def test_codex_conversation_keeps_thread_and_blocks_duplicate_turns(tmp_path, mo
     projects = "/api/workbench/projects"
     items = "/api/workbench/items"
     project = client.post(projects, json={"name": "项目", "repo_path": str(tmp_path)}).json()
-    payload = {"project_id": project["id"], "executor": "codex", "title": "测试对话", "description": "首条消息"}
+    payload = {
+        "project_id": project["id"], "executor": "codex", "title": "测试对话",
+        "description": "首条消息", "module_key": " Orders ",
+    }
     assert client.post(items, json={**payload, "redmine_issue_id": 2}).status_code == 400
     assert client.post(items, json={**payload, "description": " "}).status_code == 400
-    created = client.post(items, json=payload).json()
+    response = client.post(items, json=payload)
+    assert response.status_code == 200, response.text
+    created = response.json()
     item_id = created["id"]
     path = f"{items}/{item_id}"
     conversation = path + "/conversation"
+    complete = conversation + "/complete"
     scheduler = workbench_scheduler.WorkbenchScheduler()
+    assert created["module_key"] == "orders"
+    with factory.begin() as db:
+        db.add(WorkItem(
+            id="active-pi", project_id=project["id"], title="同模块 Pi",
+            executor="pi", mode="change", status="running", module_key="orders",
+        ))
+        db.add(WorkItem(
+            id="other-conversation", project_id=project["id"], title="同项目待复核",
+            executor="codex", mode="conversation", status="review",
+        ))
 
+    assert client.post(complete, json={"review_updated_at": created["updated_at"]}).status_code == 409
     fake.failure = "startup"
+    scheduler._dispatch()
+    assert client.get(path).json()["status"] == "queued"
+    assert client.patch(path + "/module", json={"module_key": " Invoices "}).status_code == 200
+    assert client.get(path).json()["module_key"] == "invoices"
     scheduler._dispatch()
     assert client.get(path).json()["status"] == "failed"
     assert client.get(conversation).json()["turns"] == []
@@ -88,19 +109,37 @@ def test_codex_conversation_keeps_thread_and_blocks_duplicate_turns(tmp_path, mo
     item = client.get(path).json()
     assert item["executor"] == "codex"
     assert item["mode"] == "conversation"
-    assert item["status"] == "done"
+    assert item["status"] == "review"
     assert item["session_id"] == "native-thread"
     assert client.get(conversation, params={"cursor": "page"}).json() == {
         "turns": [{"id": "externally-sent", "messages": []}], "next_cursor": "page",
     }
+
+    assert client.post(conversation, json={"message": "复核后补充"}).status_code == 200
+    scheduler._dispatch()
+    updated = client.get(path).json()
+    assert updated["status"] == "review"
+    assert client.post(complete, json={"review_updated_at": item["updated_at"]}).status_code == 409
+    approval = {"review_updated_at": updated["updated_at"]}
+    assert client.post(complete, json=approval).status_code == 200
+    item = client.get(path).json()
+    assert item["status"] == "done"
+    assert item["session_id"] == "native-thread"
+    assert client.post(complete, json=approval).status_code == 409
+    with factory() as db:
+        assert db.get(WorkItem, item_id).completed_at is not None
+
+    assert client.post(conversation, json={"message": "完成后继续"}).status_code == 200
+    scheduler._dispatch()
+    assert client.get(path).json()["status"] == "review"
 
     fake.failure = "turn"
     assert client.post(conversation, json={"message": "第二轮"}).status_code == 200
     scheduler._dispatch()
     assert client.get(path).json()["status"] == "failed"
     assert client.post(path + "/pi/new-session").status_code == 400
-    assert fake.resumed_ids == [None, "native-thread"]
-    assert fake.prompts == ["重试首条消息", "第二轮"]
+    assert fake.resumed_ids == [None, "native-thread", "native-thread", "native-thread"]
+    assert fake.prompts == ["重试首条消息", "复核后补充", "完成后继续", "第二轮"]
 
     with factory.begin() as db:
         item = db.get(WorkItem, item_id)

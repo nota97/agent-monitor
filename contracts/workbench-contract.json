@@ -45,6 +45,7 @@
     "delivery_files": ["完成报告.md"]
   },
   "fuyun_audit_markers": ["FUYUN_TARGET", "FUYUN_SNAPSHOT", "FUYUN_ROLLBACK", "FUYUN_VERIFY_TARGET"],
+  "fuyun_snapshot_pair_suffix": ".snapshots.json",
   "review_scope_prefix": "WB-",
   "reviewer_result": {
     "version": 1,

@@ -14,13 +14,15 @@ from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import case, desc, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from contracts import CONTRACT
 from logger import logger
 
-from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem
-from schemas import ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate
+from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem, WorkItemImportReceipt
+from schemas import ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewImage, ReviewReject, WorkItemCreate, WorkItemImport
+from services.fuyun_snapshot_service import SNAPSHOT_EVENT_KINDS
 from services.redmine_service import resolve_issue
 from services.task_result_service import RESULT_FILE, platform_change_details, platform_change_summary, prepare_task_result, report_deliverables, task_result_summary
 from settings import BASE_DIR, get_settings
@@ -439,13 +441,19 @@ def _review_baseline(db: Session, item: WorkItem) -> dict:
         raise ValueError("任务执行前 Git 基线无效，不能自动提交") from exc
 
 
+def project_lock_filter():
+    return WorkItem.status.in_(ACTIVE_PROJECT_STATUSES) & ~(
+        (WorkItem.status == "review") & (WorkItem.mode == "conversation")
+    )
+
+
 def queue_git_delivery(db: Session, item: WorkItem, project: Project) -> None:
     other_active = (
         db.query(WorkItem)
         .filter(
             WorkItem.project_id == item.project_id,
             WorkItem.id != item.id,
-            WorkItem.status.in_(ACTIVE_PROJECT_STATUSES),
+            project_lock_filter(),
         )
         .first()
     )
@@ -617,12 +625,19 @@ def create_project_from_template(db: Session, payload: ProjectTemplateCreate) ->
 
 
 def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
+    item = _add_work_item(db, payload)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+def _add_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
     project = db.get(Project, payload.project_id)
     if project is None or not project.active:
         raise ValueError("项目不存在或已停用")
 
     conversation = payload.executor == "codex"
-    if conversation and (payload.redmine_issue_id or payload.mode or payload.module_key):
+    if conversation and (payload.redmine_issue_id or payload.mode):
         raise ValueError("Codex 对话使用本地项目和独立的执行方式")
 
     issue = None
@@ -676,9 +691,42 @@ def create_work_item(db: Session, payload: WorkItemCreate) -> WorkItem:
     # TaskEvent has only the foreign-key ID, so flush the parent before adding it.
     db.flush()
     add_event(db, item.id, "created", "任务已加入待执行队列")
-    db.commit()
-    db.refresh(item)
     return item
+
+
+class WorkItemImportConflict(ValueError):
+    pass
+
+
+def _import_receipt(receipt: WorkItemImportReceipt, request_hash: str) -> dict:
+    if receipt.request_hash != request_hash:
+        raise WorkItemImportConflict("该批次编号已用于其他任务清单")
+    return {"batch_key": receipt.batch_key, "items": json.loads(receipt.items_json)}
+
+
+def import_work_items(db: Session, payload: WorkItemImport) -> dict:
+    content = json.dumps(payload.model_dump(exclude={"batch_key"}), ensure_ascii=False, sort_keys=True)
+    request_hash = hashlib.sha256(content.encode()).hexdigest()
+    try:
+        with db.begin():
+            receipt = db.get(WorkItemImportReceipt, payload.batch_key)
+            if receipt is not None:
+                return _import_receipt(receipt, request_hash)
+
+            receipt = WorkItemImportReceipt(batch_key=payload.batch_key, request_hash=request_hash, items_json="[]")
+            db.add(receipt)
+            db.flush()
+            items = []
+            for entry in payload.items:
+                item = _add_work_item(db, WorkItemCreate(project_id=payload.project_id, **entry.model_dump()))
+                items.append({"id": item.id, "title": item.title})
+            receipt.items_json = json.dumps(items, ensure_ascii=False)
+            return {"batch_key": payload.batch_key, "items": items}
+    except IntegrityError:
+        receipt = db.get(WorkItemImportReceipt, payload.batch_key)
+        if receipt is None:
+            raise
+        return _import_receipt(receipt, request_hash)
 
 
 def build_task_prompt(item: WorkItem, project: Project, codex_escalation: str | None = None, *, reuse_context: bool = False) -> str:
@@ -791,6 +839,23 @@ def fuyun_change_rounds_for_item(db: Session, item: WorkItem) -> list[dict]:
             if previous.get(target) != change:
                 group["changes"][target] = change
             previous[target] = change
+
+    audit_events = db.query(TaskEvent).filter(
+        TaskEvent.work_item_id == item.id, TaskEvent.kind.in_(SNAPSHOT_EVENT_KINDS),
+    ).order_by(TaskEvent.id)
+    seen_audits = set()
+    for event in audit_events:
+        payload = json.loads(event.payload or "{}")
+        run_id, target, audit_path, diff = (payload.get(key) for key in ("run_id", "target", "audit_path", "snapshot_diff"))
+        if run_id not in run_rounds or not target or not diff or not audit_path or audit_path in seen_audits:
+            continue
+        seen_audits.add(audit_path)
+        number = run_rounds[run_id]
+        group = groups.setdefault(number, {"round": number, "changes": {}})
+        change = group["changes"].setdefault(target, {
+            "target": target, "name": target, "status": "已回读", "properties": [], "evidence": [],
+        })
+        change.setdefault("snapshot_diffs", []).append(diff)
 
     for review in reviews:
         number = run_rounds[review.run_id]
@@ -1245,16 +1310,18 @@ def item_events(db: Session, item_id: str) -> list[dict]:
     if pending_baseline:
         visible_events.append(pending_baseline)
 
-    serialized = [
-        {
+    serialized = []
+    for event in visible_events:
+        payload = json.loads(event.payload) if event.payload else None
+        if payload and event.kind in SNAPSHOT_EVENT_KINDS:
+            payload.pop("snapshot_diff", None)
+        serialized.append({
             "id": event.id,
             "kind": event.kind,
             "message": event.message,
-            "payload": json.loads(event.payload) if event.payload else None,
+            "payload": payload,
             "created_at": event.created_at.isoformat(),
-        }
-        for event in visible_events
-    ]
+        })
     if repeated_events:
         serialized.append(
             {

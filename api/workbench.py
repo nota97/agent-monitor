@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session
 
 from database.session import get_db
 from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
-from schemas import BlockerResponse, DeliveryPrepareRequest, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemModuleUpdate, WorkItemSupplement
-from services.agent_workbench_service import queue_conversation_message
+from schemas import BlockerResponse, ConversationComplete, DeliveryPrepareRequest, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemImport, WorkItemModuleUpdate, WorkItemSupplement
+from services.agent_workbench_service import complete_conversation, queue_conversation_message
 from services.delivery_service import prepare_delivery
 from services.task_result_service import RESULT_FILE, latest_task_result, load_task_result
 from services.knowledge_query_service import read_knowledge, search_knowledge, validate_knowledge_path
@@ -18,11 +18,13 @@ from services.pi_workbench_service import capture_knowledge, refresh_review_repo
 from services.redmine_service import RedmineError, fetch_attachment
 from services.timing_service import item_timing
 from services.workbench_service import (
+    WorkItemImportConflict,
     approve_review,
     add_event,
     create_project,
     create_project_from_template,
     create_work_item,
+    import_work_items,
     item_attachments,
     item_dict,
     item_events,
@@ -102,6 +104,16 @@ def add_work_item(payload: WorkItemCreate, db: Session = Depends(get_db)) -> dic
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+@router.post("/api/workbench/items/import")
+def import_work_item_batch(payload: WorkItemImport, db: Session = Depends(get_db)) -> dict:
+    try:
+        return import_work_items(db, payload)
+    except WorkItemImportConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/api/workbench/items/{item_id}")
 def work_item_detail(item_id: str, db: Session = Depends(get_db)) -> dict:
     item = db.get(WorkItem, item_id)
@@ -144,6 +156,20 @@ def send_conversation_message(item_id: str, payload: WorkItemSupplement, db: Ses
             raise HTTPException(status_code=400, detail="该任务不支持对话")
         raise HTTPException(status_code=409, detail="当前已有轮次排队或运行")
     add_event(db, item_id, "conversation_queued", "消息已加入队列")
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/api/workbench/items/{item_id}/conversation/complete")
+def mark_conversation_complete(item_id: str, payload: ConversationComplete, db: Session = Depends(get_db)) -> dict:
+    if not complete_conversation(db, item_id, payload.review_updated_at):
+        item = db.get(WorkItem, item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if item.mode != "conversation":
+            raise HTTPException(status_code=400, detail="该任务请使用复核流程")
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后再确认")
+    add_event(db, item_id, "conversation_completed", "用户确认完成")
     db.commit()
     return {"success": True}
 

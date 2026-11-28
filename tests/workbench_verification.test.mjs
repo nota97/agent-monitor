@@ -186,4 +186,9 @@ test("浮云变更按轮展示，最新轮在前，旧轮修改内容保留并�
   assert(html.includes("&lt;script&gt;fixed&lt;/script&gt;") && !html.includes("<script>"));
   context.item = { fuyun_change_rounds: [{ round: 1, changes: [], summary: "旧版报告的列表修改" }] };
   assert(vm.runInContext("platformChangesHtml(item)", context).includes("旧版报告的列表修改"));
+  context.item = { fuyun_change_rounds: [{ round: 1, changes: [{ ...change, code_after: "旧摘要片段",
+    snapshot_diffs: [{ instance: "test.invalid", lines: ["-before", "+<script>after</script>"], truncated: false }] }] }] };
+  const snapshotHtml = vm.runInContext("platformChangesHtml(item)", context);
+  assert(snapshotHtml.includes("配置快照差异") && snapshotHtml.includes("snapshot-removed") && snapshotHtml.includes("snapshot-added"));
+  assert(snapshotHtml.includes("+&lt;script&gt;after&lt;/script&gt;") && !snapshotHtml.includes("旧摘要片段"));
 });
