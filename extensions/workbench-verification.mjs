@@ -1,7 +1,5 @@
-import { readFileSync } from "node:fs";
-
-export const verificationPolicy = readFileSync(new URL("./workbench-verification.md", import.meta.url), "utf8").trim();
-export const reviewMethod = readFileSync(new URL("./workbench-review-method.md", import.meta.url), "utf8").trim();
+export { reviewMethod, verificationPolicy } from "./workbench-policy.mjs";
+import { reviewMethod } from "./workbench-policy.mjs";
 
 export async function addVerificationReviewContext(toolName, input, baseUrl, itemId) {
 	if (toolName !== "subagent") return;

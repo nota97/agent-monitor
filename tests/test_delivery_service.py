@@ -46,7 +46,8 @@ def test_preparation_archives_old_narrative_is_idempotent_and_keeps_runtime_pend
     (package / RESULT_FILE).write_text(json.dumps(result, ensure_ascii=False))
     first = prepare_delivery(db, item, project, "run")
     assert first["valid"] is True
-    assert "验收矩阵.md" in first["generated"]
+    assert "验收矩阵.md" not in first["generated"]
+    assert set(first["generated"]) >= {RESULT_FILE, "完成报告.md"}
     report = (package / "完成报告.md").read_text()
     archives = list((package / "evidence").glob("report-before-compact-*.md"))
     assert len(archives) == 1 and "保留我写的叙述" in archives[0].read_text()
@@ -165,10 +166,11 @@ def test_local_api_uses_same_preparation_and_read_only_history_check(delivery):
 
 def test_missing_generated_artifacts_do_not_block_but_unsafe_paths_do(delivery):
     db, project, item, package, _ = delivery
-    (package / "验收矩阵.md").unlink()
-    missing_matrix = prepare_delivery(db, item, project, "run", check_only=True)
-    assert missing_matrix["valid"] is True
-    assert not (package / "验收矩阵.md").exists()
+    legacy_matrix = package / "验收矩阵.md"
+    legacy_matrix.write_text("旧工作包矩阵\n", encoding="utf-8")
+    checked = prepare_delivery(db, item, project, "run", check_only=True)
+    assert checked["valid"] is True
+    assert legacy_matrix.read_text(encoding="utf-8") == "旧工作包矩阵\n"
 
     (package / "完成报告.md").unlink()
     for name in ("开发切片.md", "验证记录.md", "复核记录.md"):
@@ -176,11 +178,11 @@ def test_missing_generated_artifacts_do_not_block_but_unsafe_paths_do(delivery):
     legacy = prepare_delivery(db, item, project, "run", check_only=True)
     assert legacy["valid"] is True
     assert prepare_delivery(db, item, project, "run")["valid"]
-    assert (package / "完成报告.md").is_file() and (package / "验收矩阵.md").is_file()
-    (package / "验收矩阵.md").unlink()
+    assert (package / "完成报告.md").is_file() and (package / RESULT_FILE).is_file()
     outside = package.parent / "outside.md"
     outside.write_text("不可覆盖")
-    (package / "验收矩阵.md").symlink_to(outside)
+    (package / "完成报告.md").unlink()
+    (package / "完成报告.md").symlink_to(outside)
     assert not prepare_delivery(db, item, project, "run", check_only=True)["valid"]
     assert outside.read_text() == "不可覆盖"
 
@@ -610,7 +612,7 @@ def test_rejected_requirement_can_be_prepared_before_current_reviewer(delivery):
     assert before == {p: p.read_bytes() for p in package.rglob("*") if p.is_file()}
     prepared = prepare_delivery(db, item, project, "run", updates=updates)
     assert prepared["valid"]
-    assert set(prepared["generated"]) >= {RESULT_FILE, "完成报告.md", "验收矩阵.md"}
+    assert set(prepared["generated"]) >= {RESULT_FILE, "完成报告.md"}
     saved = json.loads((package / RESULT_FILE).read_text())
     assert saved["requirements"][-1]["requirement"] == "表体的导入和修改导入按钮里也补充此逻辑"
     assert saved["requirements"][-1]["verification"] == saved["runtime"]["status"] == "pending"

@@ -339,21 +339,48 @@ async function openItem(itemId, quiet = false) {
       item.fuyun_change_rounds,
       item.deliverables,
       item.knowledge_usage,
-      item.timing,
       item.blocker?.id,
       item.review?.id,
       item.events?.[0]?.id,
     ]);
     if (quiet && detailSignature === state.detailSignature) {
       if (item.mode === "conversation") await refreshConversation(itemId);
+      else {
+        const timing = $("#taskTiming");
+        if (timing) timing.innerHTML = timingHtml(item.timing);
+      }
       return;
     }
     const sheet = $("#taskSheet");
     const scrollTop = quiet ? sheet.scrollTop : 0;
+    const knowledgeOpen = quiet && state.currentItemId === itemId && $("#taskKnowledge")?.open;
     state.currentItemId = itemId;
     state.detailSignature = detailSignature;
     const draft = state.conversation?.itemId === itemId ? $("#conversationInput")?.value : "";
-    $("#taskDetail").innerHTML = detailHtml(item);
+    const detail = $("#taskDetail");
+    const snapshotState = new Map();
+    if (quiet) {
+      detail.querySelectorAll("[data-snapshot-key]").forEach((block) => {
+        const pre = block.querySelector(".platform-snapshot");
+        snapshotState.set(block.dataset.snapshotKey, {
+          open: block.open,
+          scrollTop: pre?.scrollTop || 0,
+          scrollLeft: pre?.scrollLeft || 0,
+        });
+      });
+    }
+    detail.innerHTML = detailHtml(item, knowledgeOpen);
+    snapshotState.forEach((previous, key) => {
+      const block = [...detail.querySelectorAll("[data-snapshot-key]")]
+        .find((candidate) => candidate.dataset.snapshotKey === key);
+      if (!block) return;
+      block.open = previous.open;
+      const pre = block.querySelector(".platform-snapshot");
+      if (pre) {
+        pre.scrollTop = previous.scrollTop;
+        pre.scrollLeft = previous.scrollLeft;
+      }
+    });
     if (item.mode === "conversation") {
       if (state.conversation?.itemId !== itemId) {
         state.conversation = { itemId, latest: [], older: [], cursor: null, loadedOlder: false, inFlight: false };
@@ -380,19 +407,19 @@ function platformChangesHtml(item) {
   if (!rounds.some(group => group.changes.length || group.summary)) return "";
   return `<section class="detail-section"><h3>浮云平台变更</h3>${rounds.map(group => `<div class="platform-change-round">
     <h4>${group.round ? `第 ${escapeHtml(group.round)} 轮改动` : "历史变更（轮次未记录）"}${group.changes.length ? `<small>${group.changes.length} 项</small>` : ""}</h4>
-    ${group.changes.length ? `<div class="platform-changes">${group.changes.map(platformChangeHtml).join("")}</div>`
+    ${group.changes.length ? `<div class="platform-changes">${group.changes.map((change, index) => platformChangeHtml(change, group.round, index)).join("")}</div>`
       : `<div class="summary-box">${escapeHtml(group.summary || "本轮未记录新增浮云变更。")}</div>`}
   </div>`).join("")}</section>`;
 }
 
-function platformChangeHtml(change) {
+function platformChangeHtml(change, round, changeIndex) {
   const snapshots = change.snapshot_diffs || [];
   return `<article class="platform-change">
     <div class="platform-change-head"><strong>${escapeHtml(change.name)}</strong><span>${escapeHtml(change.status)}</span></div>
     <p>平台编码：<code>${escapeHtml(change.code || "未记录")}</code></p>
     ${change.description || !snapshots.length ? `<p>本轮改动：${escapeHtml(change.description || change.properties.find(property => property.label === "本轮改动")?.value || "未单独记录，展开查看详情")}</p>` : ""}
     ${change.code_path ? `<p>修改位置：<code>${escapeHtml(change.code_path)}</code></p>` : ""}
-    ${snapshots.length ? snapshots.map(platformSnapshotHtml).join("") : change.code_before || change.code_after ? `<div class="platform-code-change"><p>修改前</p><pre><code>${escapeHtml(change.code_before || "（空）")}</code></pre><p>修改后</p><pre><code>${escapeHtml(change.code_after || "（空）")}</code></pre></div>` : ""}
+    ${snapshots.length ? snapshots.map((snapshot, index) => platformSnapshotHtml(snapshot, [round, change.target, changeIndex, index])).join("") : change.code_before || change.code_after ? `<div class="platform-code-change"><p>修改前</p><pre><code>${escapeHtml(change.code_before || "（空）")}</code></pre><p>修改后</p><pre><code>${escapeHtml(change.code_after || "（空）")}</code></pre></div>` : ""}
     <details><summary>查看详情</summary>
     <div class="platform-change-target">${escapeHtml(change.target)}</div>
     ${change.properties.length ? `<dl>${change.properties.map(property => `<dt>${escapeHtml(property.label)}</dt><dd>${escapeHtml(property.value)}</dd>`).join("")}</dl>` : ""}
@@ -403,14 +430,14 @@ function platformChangeHtml(change) {
   </article>`;
 }
 
-function platformSnapshotHtml(snapshot) {
+function platformSnapshotHtml(snapshot, key) {
   const label = `配置快照差异 · ${snapshot.instance}`;
   if (!snapshot.lines.length) return `<p>快照无配置差异 · ${escapeHtml(snapshot.instance)}</p>`;
   const lines = snapshot.lines.map(line => {
     const kind = line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "context";
     return `<span class="snapshot-${kind}">${escapeHtml(line)}</span>`;
   });
-  return `<details class="platform-code-change"><summary>${escapeHtml(label)}</summary>
+  return `<details class="platform-code-change" data-snapshot-key="${escapeHtml(JSON.stringify(key))}" open><summary>${escapeHtml(label)}</summary>
     <pre class="platform-snapshot"><code>${lines.join("\n")}</code></pre>${snapshot.truncated ? "<p>差异预览已截断</p>" : ""}</details>`;
 }
 
@@ -507,7 +534,7 @@ async function sendConversationMessage(form) {
   }
 }
 
-function detailHtml(item) {
+function detailHtml(item, knowledgeOpen = false) {
   if (item.mode === "conversation") return conversationDetailHtml(item);
   const source = item.external_id ? `REDMINE #${item.external_id}` : "LOCAL TASK";
   const events = (item.events || []).filter(event => !["model_response", "tool_finished"].includes(event.kind));
@@ -520,16 +547,16 @@ function detailHtml(item) {
   ${actionHtml(item)}
   ${item.result_summary || item.deliverables?.length ? completionReportHtml(item) : ""}
   ${platformChangesHtml(item)}
-  ${item.task_result ? taskResultHtml(item.task_result) : reportSecondaryHtml(item.result_summary, item.id)}
   <section class="detail-section"><h3>任务说明</h3><div class="detail-description">${renderDescription(item)}</div></section>
   ${item.supplemental_description ? `<section class="detail-section"><h3>用户补充说明</h3><div class="detail-description">${escapeHtml(item.supplemental_description)}</div></section>` : ""}
   ${item.work_package_path ? `<section class="detail-section"><h3>工作包</h3><div class="detail-description">${escapeHtml(item.work_package_path)}</div></section>` : ""}
+  ${item.task_result ? taskResultHtml(item.task_result) : reportSecondaryHtml(item.result_summary, item.id)}
   ${acceptanceMatrixHtml(item.acceptance_matrix)}
-  ${knowledgeUsageHtml(item.knowledge_usage)}
+  ${knowledgeUsageHtml(item.knowledge_usage, knowledgeOpen)}
   <section class="detail-section"><h3>执行记录</h3><div class="timeline">${visibleEvents.map(eventHtml).join("") || '<div class="timeline-item">等待调度</div>'}</div>${olderEvents.length ? `<details class="timeline-more"><summary>查看更早的 ${olderEvents.length} 条记录</summary><div class="timeline">${olderEvents.map(eventHtml).join("")}</div></details>` : ""}</section>
   ${sessionHtml(item)}
   ${moduleHtml(item)}
-  ${timingHtml(item.timing)}`;
+  <div id="taskTiming">${timingHtml(item.timing)}</div>`;
 }
 
 function timingHtml(timing) {
@@ -565,7 +592,7 @@ function acceptanceMatrixHtml(matrix) {
   return `<section class="detail-section"><details><summary>跨层验收矩阵</summary><div class="matrix-scroll"><table class="acceptance-matrix"><thead><tr><th>层</th><th>范围</th><th>验收要求</th><th>验证方式</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div></details></section>`;
 }
 
-function knowledgeUsageHtml(record) {
+function knowledgeUsageHtml(record, open = false) {
   if (!record) return "";
   const scouts = record.scouts || [];
   const queries = (record.queries || []).filter((query) => query.actor !== "scout");
@@ -592,7 +619,7 @@ function knowledgeUsageHtml(record) {
     : scouts.length ? "" : "<p>本任务尚未查询知识库。</p>";
   const readHtml = reads.length ? `<p>已读：${reads.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>${entry.section ? ` #${escapeHtml(entry.section)}` : ""}`).join("、")}</p>` : "";
   const adoptedHtml = adopted.length ? `<p>已采用：${adopted.map((entry) => `<code>${escapeHtml(entry.path || "")}</code>${entry.section ? ` #${escapeHtml(entry.section)}` : ""}（${escapeHtml(entry.reason || "")}）`).join("、")}</p>` : "";
-  return `<section class="detail-section"><h3>知识查询轨迹</h3><div class="summary-box">${metricsHtml}${unclosedHtml}${scoutHtml}${queryHtml}${readHtml}${adoptedHtml}</div></section>`;
+  return `<section class="detail-section"><details id="taskKnowledge"${open ? " open" : ""}><summary>知识查询轨迹</summary><div class="summary-box">${metricsHtml}${unclosedHtml}${scoutHtml}${queryHtml}${readHtml}${adoptedHtml}</div></details></section>`;
 }
 
 function moduleHtml(item) {

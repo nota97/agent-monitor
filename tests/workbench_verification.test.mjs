@@ -190,5 +190,48 @@ test("浮云变更按轮展示，最新轮在前，旧轮修改内容保留并�
     snapshot_diffs: [{ instance: "test.invalid", lines: ["-before", "+<script>after</script>"], truncated: false }] }] }] };
   const snapshotHtml = vm.runInContext("platformChangesHtml(item)", context);
   assert(snapshotHtml.includes("配置快照差异") && snapshotHtml.includes("snapshot-removed") && snapshotHtml.includes("snapshot-added"));
+  assert.match(snapshotHtml, /<details class="platform-code-change"[^>]*data-snapshot-key="[^"]+"[^>]* open>/);
   assert(snapshotHtml.includes("+&lt;script&gt;after&lt;/script&gt;") && !snapshotHtml.includes("旧摘要片段"));
+});
+
+test("快照差异默认展开，耗时刷新不触发详情重建", () => {
+  const source = readFileSync(new URL("../static/workbench.js", import.meta.url), "utf8");
+  const detailSignature = source.slice(source.indexOf("const detailSignature"), source.indexOf("if (quiet && detailSignature", source.indexOf("const detailSignature")));
+  assert(!detailSignature.includes("item.timing"));
+  assert(source.includes('const timing = $("#taskTiming");'));
+  const context = vm.createContext({
+    document: { querySelector: () => ({ addEventListener() {} }), querySelectorAll: () => [], addEventListener() {} },
+    fetch: () => new Promise(() => {}), setInterval() {},
+  });
+  vm.runInContext(source, context);
+  const html = vm.runInContext(`platformSnapshotHtml({ instance: "review", lines: ["-old", "+new"] }, [3, "form:1", 0, 0])`, context);
+  assert.match(html, /<details class="platform-code-change"[^>]* open>/);
+  assert.match(html, /data-snapshot-key=/);
+});
+
+test("打开任务时知识查询轨迹默认折叠，后台刷新保留手动展开", async () => {
+  const classList = { add() {}, remove() {} };
+  const sheet = { classList, scrollTop: 0, setAttribute() {} };
+  const detail = { innerHTML: "", querySelectorAll: () => [], addEventListener() {} };
+  const knowledge = { open: false };
+  const nodes = { taskSheet: sheet, taskDetail: detail, sheetBackdrop: { classList }, taskKnowledge: knowledge };
+  const item = { id: "task-1", mode: "change", status: "review", knowledge_usage: { metrics: { main_query_count: 1 } } };
+  const context = vm.createContext({
+    document: { querySelector: selector => nodes[selector.slice(1)] || { addEventListener() {} }, querySelectorAll: () => [], addEventListener() {} },
+    fetch: url => url === "/api/workbench/items/task-1" ? Promise.resolve({ ok: true, json: async () => item }) : new Promise(() => {}),
+    setInterval() {},
+  });
+  vm.runInContext(readFileSync(new URL("../static/workbench.js", import.meta.url), "utf8"), context);
+  await vm.runInContext('openItem("task-1")', context);
+  assert.match(detail.innerHTML, /<details id="taskKnowledge"><summary>知识查询轨迹<\/summary>/);
+  assert.match(detail.innerHTML, /主代理查询 1 次/);
+
+  knowledge.open = true;
+  item.knowledge_usage.metrics.main_query_count = 2;
+  await vm.runInContext('openItem("task-1", true)', context);
+  assert.match(detail.innerHTML, /<details id="taskKnowledge" open><summary>知识查询轨迹<\/summary>/);
+  assert.match(detail.innerHTML, /主代理查询 2 次/);
+
+  await vm.runInContext('openItem("task-1")', context);
+  assert.match(detail.innerHTML, /<details id="taskKnowledge"><summary>知识查询轨迹<\/summary>/);
 });

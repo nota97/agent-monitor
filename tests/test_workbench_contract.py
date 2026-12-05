@@ -55,7 +55,10 @@ def test_contract_shape():
     assert set(CONTRACT["reserved_env_keys"]) <= set(CONTRACT["env"])
     assert set(CONTRACT["gate_env_keys"]) <= set(CONTRACT["env"])
     assert CONTRACT["modes"] == ["investigate", "change", "delivery"]
-    assert CONTRACT["work_package"]["delivery_files"] == [CONTRACT["work_package"]["report_file"]]
+    assert CONTRACT["work_package"]["delivery_files"] == [
+        CONTRACT["work_package"]["report_file"],
+        CONTRACT["work_package"]["result_file"],
+    ]
     assert len(CONTRACT["fuyun_audit_markers"]) == 4
     assert CONTRACT["reviewer_result"]["required_fields"] == list(CONTRACT["reviewer_result"]["fields"])
 

@@ -74,7 +74,7 @@ def cleanup_review_images(db: Session, current: datetime | None = None) -> int:
 
 
 def archive_stale_work_packages(db: Session, current: datetime | None = None) -> int:
-    # 完成超期任务只压 evidence/(体积大头)，完成报告、结果 JSON 和验收矩阵保持可读
+    # 完成超期任务只压 evidence/(体积大头)，完成报告和结果 JSON 保持可读
     archive_days = getattr(get_settings().workbench, "work_package_archive_days", 7)
     cutoff = (current or datetime.now().astimezone()) - timedelta(days=archive_days)
     archived = 0
@@ -217,9 +217,6 @@ def ensure_work_package(db: Session, item: WorkItem, project: Project) -> Path |
         report_path = package / _REPORT_FILE
         if not report_path.exists():
             report_path.touch()
-        matrix_path = package / "验收矩阵.md"
-        if not matrix_path.exists():
-            matrix_path.write_text(acceptance_matrix_markdown(item), encoding="utf-8")
     return package
 
 
@@ -279,21 +276,11 @@ def build_acceptance_matrix(item: WorkItem) -> list[dict]:
             "layer": "回归/交付证据",
             "required": True,
             "requirement": "汇总改动文件、审计、完成报告中的验证与人工验收项及遗留风险。",
-            "verification": "完成报告、任务结果、验收矩阵与事件记录齐全",
+            "verification": "完成报告、任务结果与事件记录齐全",
             "status": "pending",
             "evidence": "",
         },
     ]
-
-
-def acceptance_matrix_markdown(item: WorkItem) -> str:
-    matrix = _acceptance_matrix(item)
-    lines = ["# 跨层验收矩阵", "", f"- 工作台任务：{item.id}", f"- 标题：{item.title}", "", "| 层 | 范围 | 验收要求 | 验证方式 | 状态 | 证据 |", "|---|---|---|---|---|---|"]
-    for row in matrix:
-        required = "任务相关" if row["required"] else "按实际改动"
-        lines.append(f"| {row['layer']} | {required} | {row['requirement']} | {row['verification']} | {row['status']} | {row['evidence']} |")
-    lines.extend(["", "> 矩阵是已有结论的索引，不是六项必做检查。仅更新本次实际涉及且已有证据的层；未记录层可保留 `pending`，不要求逐层补齐，也不因此新增测试或阻塞收尾。"])
-    return "\n".join(lines) + "\n"
 
 
 def _acceptance_matrix(item: WorkItem) -> list[dict]:
@@ -312,11 +299,6 @@ def prepare_acceptance_matrix(db: Session, item: WorkItem, project: Project) -> 
     if not item.acceptance_matrix:
         item.acceptance_matrix = json.dumps(matrix, ensure_ascii=False)
     add_event(db, item.id, "acceptance_matrix_ready", "任务启动前已准备跨层验收矩阵", {"layers": [row["id"] for row in matrix]})
-    package = work_package_path(item, project)
-    if package and item.mode == "delivery":
-        matrix_path = package / "验收矩阵.md"
-        if not matrix_path.exists():
-            matrix_path.write_text(acceptance_matrix_markdown(item), encoding="utf-8")
     return matrix
 
 

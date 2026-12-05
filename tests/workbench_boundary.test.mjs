@@ -84,7 +84,7 @@ test("模式升级后只有工作台提供当前业务规则，重载会话后�
       const prompt = await f.prompt();
       assert.doesNotMatch(prompt, /【当前模式：探索排查】|模式=investigate|扩展最多放行一次初审/);
       assert.match(prompt, /模式=change/);
-      assert.equal(prompt.split("## 验证\n").length - 1, 1);
+      assert.match(prompt, /以原始需求和真实入口确定验收结果/);
       assert.equal(await f.prompt(), prompt);
       const { extensions, errors } = await loadExtensions([gatePath], f.root);
       assert.deepEqual(errors, []);
@@ -134,7 +134,7 @@ test("工作台掌握复核准入，全局扩展只适配结果协议", async t 
   f.api.contextAvailable = true;
   const input = { agent: "reviewer", task: "复核" };
   assert.notEqual((await f.call("subagent", input, "first"))?.block, true);
-  assert.equal(input.task.split("## 验证与复核").length - 1, 1);
+  assert.match(input.task, /独立核对原始需求、反馈、失败证据和本轮 diff/);
   assert.match(input.task, /原始需求/);
   assert.match(input.task, /STANDARDS_STATUS=/);
   assert(f.requests.filter(row => row.path.endsWith("/delivery/prepare")).every(row => row.body.check_only === true));

@@ -201,7 +201,7 @@ def test_work_item_mode_controls_work_package_shape(tmp_path):
     assert delivery_package is not None and (delivery_package / "evidence").is_dir()
     assert (delivery_package / "完成报告.md").is_file()
     assert (delivery_package / "任务结果.json").is_file()
-    assert (delivery_package / "验收矩阵.md").is_file()
+    assert not (delivery_package / "验收矩阵.md").exists()
     assert not any((delivery_package / name).exists() for name in ["开发切片.md", "验证记录.md", "复核记录.md"])
     assert item_dict(db, delivery, project)["work_package_path"] == str(delivery_package)
 

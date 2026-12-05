@@ -151,13 +151,10 @@ export function registerFuyunVerify(pi, Type, deps) {
     name: 'fuyun_verify', label: 'Fuyun 定向验证', executionMode: 'sequential',
     description: '浮云验证：platform 先用业务账号执行受影响列表基础查询，失败即停止，再验证本次改动；只传 view_codes 即可查基本可用性。backend 按项目配置运行指定测试。仅保存 evidence/，不写业务数据。',
     promptGuidelines: [
-      '后端先读项目 AGENTS.md，传 target、tests；javac 必须 sources，编译本次源码。环境失败先修环境，不临时切换构建路线。',
-      'fuyun_verify 列表改动先传 kind=platform,view_codes=[受影响的viewCode]；工具先查业务账号空条件第一页，500/结构错误即失败，401/403/连接不可用为pending，均停止后续用例。query 或分页列表 runtime cases 自动追加基础查询；有真实页面上下文时用 cases 保留参数和父子关系。',
-      'fuyun_verify 只补本次改动的专项验证：筛选用 query={view_code,field,value,no_match_value,expected_total?,baseline_total?}；排序等用 cases。已有配置回读直接引用，不为凑检查数量重查；未提供足量样本的翻页明确待验。',
-      '配置写入已通过的快照/回读证据直接复用；仅补运行时检查。业务写入仍走 fuyun_execute，不在此工具中执行。',
-      '结果输出各检查的状态、范围和证据；runtime 仅表示本次传入真实运行时检查，页面交互、部署及未覆盖需求仍需明确列出。复核引用此结果，不重复跑。',
-      'min 只比较数值；数组条数用 path.length min N，数组非空用 op=non_empty,expected=true。类型错误按返回提示修正后重跑同一请求，保留其余断言和阈值；工作台仅在同轮同版本且响应一致时自动审计等价纠错。',
-      '仅为定位既有验收单据的 cases 标记 purpose=sample_lookup；成功分页请求返回零条时自动保留 pending，不追加基础查询、不停止其他检查、不请求用户批准。验证筛选、排序、回填等功能使用默认行为检查，真实失败仍阻断。',
+      'backend 传项目 AGENTS.md 中的 target、tests，javac 另传本次 sources；环境失败不要切换构建路线。',
+      'platform 先用业务账号做受影响列表的基础查询，再跑本次专项 cases/query；基础 HTTP500 或结构错误为 failed，认证和连接不可用为 pending。',
+      '只验证本次改动，复用已有快照证据，不用 sample_lookup 凑检查。结果明确状态、范围、证据和未覆盖的页面/部署边界。',
+      '业务写入使用 fuyun_execute。分页不完整、零样本和不足以验证的边界保留 pending，真实失败保持 failed。',
     ],
     parameters: Type.Object({
       kind: Type.Union([Type.Literal('backend'), Type.Literal('platform')]),

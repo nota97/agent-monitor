@@ -165,10 +165,8 @@ export function registerFuyunSchema(pi, Type, deps) {
 		name: "fuyun_schema", label: "Fuyun 基础对象创建",
 		description: "受控新建物理表、独立单表ER及本任务新空表的唯一约束。凭证由工具内部消费；默认预演，apply=true首次执行；recover只读，resume仅恢复已证明未发送的物理建表或约束DDL。",
 		promptGuidelines: [
-			"先读取 /Users/gali/JobProjects/wx/agent-monitor/extensions/fuyun-schema.md，按 table → unique（需要时）→ er 逐步执行。各次调用先预演，再以完全相同报文 apply=true。",
-			"新表使用原生 actAppColList，工具强制七要素/id单主键/下划线字段名；ER使用原生objCode/objRelation，仅支持独立单表。",
-			"唯一约束仅限本工具在当前工作包新建且仍为空的表，内部取得PostgreSQL业务数据源并生成固定DDL。执行前展示SQL及恢复参考确认；生成的Liquibase脚本须纳入项目变更集。",
-			"pending后先用原报文recover=true核查。table返回已注册待建表、或unique返回已确认未发送DDL时，可用原报文resume=true继续原对象；曾发送或未知结果只允许回读，不重发。连接校验失败不重新讨论业务方案。",
+			"按 table → unique（需要时）→ er 执行，先预演，再用完全相同报文 apply=true。",
+			"pending 先 recover；只有已证明未发送物理建表或 DDL 才能 resume，已发送或结果未知只回读。跨环境交付纳入生成的 Liquibase 脚本。",
 		],
 		parameters: Type.Object({
 			base_url: Type.Optional(Type.String()),

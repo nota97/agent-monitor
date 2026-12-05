@@ -14,7 +14,7 @@ from models.workbench import Blocker, ExecutionRun, Review, TaskEvent, WorkItem
 
 def delivery_call(name: str, args: dict) -> bool:
     filename = Path(str(args.get("path") or args.get("file_path") or "")).name
-    documents = {CONTRACT["work_package"]["report_file"], CONTRACT["work_package"]["result_file"], "验收矩阵.md"}
+    documents = set(CONTRACT["work_package"]["delivery_files"])
     if name == "prepare_delivery" or (name in {"write", "edit"} and (
             filename in documents or re.fullmatch(r"finalize[-_]result\.py", filename) is not None)):
         return True
@@ -33,7 +33,7 @@ def delivery_files_state(package: str | None) -> tuple:
     if not package:
         return ()
     states = []
-    for name in (CONTRACT["work_package"]["report_file"], CONTRACT["work_package"]["result_file"], "验收矩阵.md"):
+    for name in CONTRACT["work_package"]["delivery_files"]:
         try:
             stat = (Path(package) / name).stat()
             states.append((stat.st_mtime_ns, stat.st_size))

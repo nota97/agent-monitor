@@ -84,7 +84,7 @@ export async function prepareWorkbenchReview(pi, event, ctx, mode) {
 		if (runs.some(run => !run.status || run.status === "completed") && !retry) {
 			return block("仅修复阻断问题后，才能在 reviewer task 中明确写“阻断问题已修复”再复核");
 		}
-		reviewers[0].task += `\n复核行为版本 r${revision}，仅核对本轮变更及受影响链路。${packagePath ? `需求入口与对象见 ${join(packagePath, contract.work_package.result_file)}；验收矩阵作为已有结论的索引。` : ""}`;
+		reviewers[0].task += `\n复核行为版本 r${revision}，仅核对本轮变更及受影响链路。${packagePath ? `需求入口、对象和验收层结论见 ${join(packagePath, contract.work_package.result_file)}。` : ""}`;
 		pi.appendEntry(REVIEWER_RUN_ENTRY, { id: event.toolCallId, scope, revision, retry, createdAt: new Date().toISOString(), status: "started" });
 	} catch (error) {
 		return block(`工作台复核预检失败：${error instanceof Error ? error.message : String(error)}`);

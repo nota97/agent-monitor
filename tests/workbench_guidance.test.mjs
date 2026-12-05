@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 import contract, { REVIEWER_ENABLED_ENV, WORK_MODE_ENV } from "../extensions/workbench-contract.mjs";
 import { conditionalPolicyPath, buildWorkbenchGuidance } from "../extensions/workbench-guidance.mjs";
+import { conditionalPolicy } from "../extensions/workbench-policy.mjs";
 import { reviewMethod, verificationPolicy } from "../extensions/workbench-verification.mjs";
 
 const loaderPath = path.resolve(path.dirname(process.execPath), "../lib/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js");
@@ -56,28 +56,26 @@ test("实际扩展仅注入当前模式和角色规则，专项线索通过实�
 			const { systemPrompt } = await handlers[0]({ systemPrompt: "基础提示", prompt: "Fuyun 表单调整" });
 			assert(systemPrompt.startsWith("基础提示\n\n"));
 			assert.equal(systemPrompt.split(verificationPolicy).length - 1, 1);
-			assert.equal(systemPrompt.split("禁止伪造证据或虚报通过").length - 1, 1);
+			assert.equal(systemPrompt.split("先核对需求、真实入口和保存路径").length - 1, 1);
 			assert.equal(systemPrompt.split("【当前模式：").length - 1, 1);
-			assert(systemPrompt.includes("## Fuyun\n"));
-			assert(!systemPrompt.includes("## 页面克隆\n"));
-			assert(!systemPrompt.includes("〈专项规则文件绝对路径〉"));
+			assert(systemPrompt.includes(`Fuyun\n${conditionalPolicy.fuyun}`));
+			assert(!systemPrompt.includes("页面克隆\n"));
+			assert(!systemPrompt.includes(".md"));
 			assert(!systemPrompt.includes("覆盖旧会话"));
 			assert(!systemPrompt.includes("runtime.method"));
 			if (mode === "investigate") {
-				assert(systemPrompt.includes("禁止修改项目文件、数据库或 Fuyun 配置"));
+				assert(systemPrompt.includes("只读定位、复现和验证"));
 				assert(!systemPrompt.includes("【独立复核】") && !systemPrompt.includes("【主 Agent 自检】"));
 				assert(!systemPrompt.includes("prepare_delivery(updates=...)"));
 			} else if (!enabled) {
-				assert(systemPrompt.includes("禁止调用 reviewer 或委派其他 Agent"));
-				assert(systemPrompt.includes("report.standards/spec"));
+				assert(systemPrompt.includes("本任务关闭独立 Reviewer"));
 				assert(systemPrompt.includes(reviewMethod));
 			} else {
 				assert(systemPrompt.includes("收尾准备后调用一次 reviewer"));
-				assert(systemPrompt.includes("成功复核次数不设上限"));
-				assert(systemPrompt.includes("失败或超时最多尝试两次"));
+				assert(systemPrompt.includes("完成适用的收尾准备后调用一次 reviewer"));
 				assert(!systemPrompt.includes(reviewMethod));
 			}
-			assert.equal(systemPrompt.includes("prepare_delivery(updates=...)"), mode === "delivery");
+			assert.equal(systemPrompt.includes("prepare_delivery"), mode === "delivery");
 			process.env.PI_SUBAGENT = "1";
 			assert.equal(await handlers[0]({ systemPrompt: "子代理基础提示" }), undefined);
 		}
@@ -86,7 +84,7 @@ test("实际扩展仅注入当前模式和角色规则，专项线索通过实�
 
 test("专项自动识别与未知任务的读取兜底共用可达文件", () => {
 	const base = { mode: "change", reviewerEnabled: true, packagePath: "/PROJECT/work/task" };
-	const rules = readFileSync(conditionalPolicyPath, "utf8");
+	assert.equal(conditionalPolicyPath.endsWith("workbench-policy.mjs"), true);
 	for (const [taskContext, selected] of [
 		["修复 /api/eform/manage/actAppForm/edit 配置", ["Fuyun"]],
 		["新增后端接口供按钮调用", ["后端接口"]],
@@ -95,11 +93,9 @@ test("专项自动识别与未知任务的读取兜底共用可达文件", () =>
 		["新反馈：先核对真实保存对象", []],
 	]) {
 		const prompt = buildWorkbenchGuidance({ ...base, taskContext });
-		assert(prompt.includes(conditionalPolicyPath));
-		assert(prompt.includes("新线索出现时补读"));
+		assert(!prompt.includes(conditionalPolicyPath));
 		for (const name of ["Fuyun", "后端接口", "页面克隆"]) {
-			assert(rules.includes(`## ${name}\n`));
-			assert.equal(prompt.includes(`## ${name}\n`), selected.includes(name));
+			assert.equal(prompt.includes(`${name}\n`), selected.includes(name));
 		}
 	}
 });

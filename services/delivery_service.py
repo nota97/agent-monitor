@@ -13,9 +13,7 @@ from contracts import CONTRACT
 from models.workbench import ExecutionRun, Project, WorkItem
 from services.fuyun_verification_service import verification_issues
 from services.task_result_service import RESULT_FILE, load_task_result, report_deliverables, result_issues, runtime_soft_warnings
-from services.workbench_service import (
-    _acceptance_matrix, acceptance_matrix_markdown, add_event, work_item_mode, work_package_path,
-)
+from services.workbench_service import _acceptance_matrix, add_event, work_item_mode, work_package_path
 
 BEGIN = "<!-- workbench:delivery:start -->"
 END = "<!-- workbench:delivery:end -->"
@@ -83,7 +81,7 @@ def delivery_section(result: dict, reviewer: dict, package: Path | None = None) 
         lines.extend(["", "**待办：** " + "；".join(todos)])
     lines.extend(["", "<details>", "<summary>验证结论与覆盖范围</summary>", "", f"**验证：** {verification}"])
     evidence_dir = CONTRACT["work_package"]["evidence_dir"]
-    lines.extend(["", f"**证据：** [验证及变更明细]({RESULT_FILE}) · [验收矩阵](验收矩阵.md) · [原始记录]({evidence_dir}/)", "", "</details>", END])
+    lines.extend(["", f"**证据：** [验证及变更明细]({RESULT_FILE}) · [原始记录]({evidence_dir}/)", "", "</details>", END])
     return "\n".join(lines)
 
 
@@ -91,8 +89,8 @@ def _delivery_artifact_issues(item: WorkItem, package: Path) -> list[str]:
     if work_item_mode(item) != "delivery":
         return []
     issues = []
-    # 报告和矩阵由本入口生成；缺文件不阻断生成，只拦截不安全的写入目标。
-    for name in ("验收矩阵.md", CONTRACT["work_package"]["report_file"]):
+    # 报告和结果 JSON 由本入口生成；缺文件不阻断生成，只拦截不安全的写入目标。
+    for name in CONTRACT["work_package"]["delivery_files"]:
         path = package / name
         if (path.exists() or path.is_symlink()) and (
                 not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(package.resolve())):
@@ -148,9 +146,8 @@ def prepare_delivery(db: Session, item: WorkItem, project: Project, run_id: str 
         if row["id"] == "runtime":
             row.update(status=result["runtime"]["status"], evidence=result["runtime"]["evidence"])
     report_path = package / CONTRACT["work_package"]["report_file"]
-    matrix_path = package / "验收矩阵.md"
     # 受控生成只更新当前工作包中的普通文件。
-    for path in [package / RESULT_FILE, report_path, matrix_path]:
+    for path in [package / RESULT_FILE, report_path]:
         if path.is_symlink() or not path.resolve().is_relative_to(package.resolve()):
             raise ValueError("交付文件不能是符号链接或越出工作包")
     previous_report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
@@ -166,7 +163,7 @@ def prepare_delivery(db: Session, item: WorkItem, project: Project, run_id: str 
             response["generated"].append(str(archive.relative_to(package)))
     item.acceptance_matrix = json.dumps(matrix, ensure_ascii=False)
     for path, content in [(package / RESULT_FILE, json.dumps(result, ensure_ascii=False, indent=2) + "\n"),
-                          (matrix_path, acceptance_matrix_markdown(item)), (report_path, report)]:
+                          (report_path, report)]:
         if not path.is_file() or path.read_text(encoding="utf-8") != content:
             path.write_text(content, encoding="utf-8")
             response["generated"].append(path.name)

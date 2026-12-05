@@ -28,7 +28,7 @@ def test_workbench_page_and_snapshot():
     assert static.status_code == 200
     assert script.status_code == 200
     assert page.text.count('class="form-error"') == 2
-    assert "workbench.js?v=20261128-module-lock" in page.text
+    assert "workbench.js?v=20261205-verification-order" in page.text
     assert "workbench.css?v=20261128-toolbar-center" in page.text
     assert "让任务自己向前走" not in page.text
     assert 'id="selectedProjectName"' in page.text

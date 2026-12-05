@@ -42,7 +42,7 @@
     "local_prefix": "WB-",
     "report_file": "完成报告.md",
     "result_file": "任务结果.json",
-    "delivery_files": ["完成报告.md"]
+    "delivery_files": ["完成报告.md", "任务结果.json"]
   },
   "fuyun_audit_markers": ["FUYUN_TARGET", "FUYUN_SNAPSHOT", "FUYUN_ROLLBACK", "FUYUN_VERIFY_TARGET"],
   "fuyun_snapshot_pair_suffix": ".snapshots.json",
