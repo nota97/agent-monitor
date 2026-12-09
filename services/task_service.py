@@ -14,12 +14,14 @@ from sqlalchemy.orm import Session
 from database.session import SessionLocal
 from logger import logger
 from models.task import Task
+from models.workbench import Project, WorkItem
 from providers.telegram_push import push_telegram_message
 from providers.wechaty_provider import push_message
 from services.format_service import divider, format_duration, truncate_text
 from services.security_service import find_forbidden_keyword
 from services.state_service import get_agent_session, get_work_dir, set_agent_session
 from settings import get_settings
+from services.workbench_service import add_event, new_id
 
 _counter = count(1)
 _running_processes: dict[str, subprocess.Popen[str]] = {}
@@ -50,15 +52,97 @@ def create_task(db: Session, agent: str, prompt: str, requester: str) -> Task:
     return task
 
 
+def submit_legacy_task(db: Session, agent: str, prompt: str, requester: str) -> Task:
+    """Compatibility adapter. New chat submissions enter the WorkItem queue."""
+    forbidden = find_forbidden_keyword(prompt)
+    if forbidden:
+        raise ValueError(f"任务包含危险关键词: {forbidden}")
+    if agent not in {"claude", "codex"}:
+        raise ValueError("当前仅支持 claude/codex 任务")
+    work_dir = get_work_dir()
+    projects = list(db.query(Project).filter(Project.active.is_(True)).all())
+    project = next((entry for entry in projects if work_dir and Path(entry.repo_path).resolve() == work_dir.resolve()), None)
+    if project is None and len(projects) == 1:
+        project = projects[0]
+    if project is None:
+        raise ValueError("请先使用 /dir 设置一个已登记的项目目录")
+    prompt = prompt.strip()
+    item = WorkItem(
+        id=new_id(),
+        project_id=project.id,
+        title=f"{agent}：{prompt[:100]}",
+        description=prompt,
+        source_type="wechat_legacy",
+        status="queued",
+        mode="conversation" if agent == "codex" else "change",
+        executor="codex" if agent == "codex" else "pi",
+        reviewer_enabled=agent != "codex",
+        prompt=prompt,
+    )
+    db.add(item)
+    db.flush()
+    add_event(db, item.id, "created", "由旧消息入口转换为 WorkItem 任务")
+    task = Task(
+        id=_new_task_id(),
+        agent=agent,
+        prompt=prompt,
+        requester=requester,
+        status="pending",
+        work_item_id=item.id,
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task
+
+
 def list_tasks(db: Session, limit: int = 10) -> list[Task]:
-    return list(db.query(Task).order_by(desc(Task.created_at)).limit(limit).all())
+    tasks = list(db.query(Task).order_by(desc(Task.created_at)).limit(limit).all())
+    for task in tasks:
+        _sync_legacy_task(db, task)
+    db.commit()
+    return tasks
+
+
+def _sync_legacy_task(db: Session, task: Task) -> None:
+    if not task.work_item_id:
+        return
+    item = db.get(WorkItem, task.work_item_id)
+    if item is None:
+        return
+    status = {
+        "queued": "pending",
+        "running": "running",
+        "blocked": "running",
+        "review": "success",
+        "done": "success",
+        "failed": "failed",
+        "sync_failed": "failed",
+    }.get(item.status)
+    if status:
+        task.status = status
+    task.result_summary = item.result_summary
+    task.error = item.error
+    if item.completed_at:
+        task.ended_at = item.completed_at
+        created_at = task.created_at
+        completed_at = item.completed_at
+        if created_at.tzinfo is None and completed_at.tzinfo is not None:
+            created_at = created_at.replace(tzinfo=completed_at.tzinfo)
+        elif completed_at.tzinfo is None and created_at.tzinfo is not None:
+            completed_at = completed_at.replace(tzinfo=created_at.tzinfo)
+        task.duration_seconds = int((completed_at - created_at).total_seconds())
 
 
 def list_running_tasks(db: Session, requester: str | None = None) -> list[Task]:
     query = db.query(Task).filter(Task.status.in_(["pending", "running"]))
     if requester:
         query = query.filter(Task.requester == requester)
-    return list(query.order_by(desc(Task.created_at)).all())
+    tasks = list(query.order_by(desc(Task.created_at)).all())
+    for task in tasks:
+        _sync_legacy_task(db, task)
+    db.commit()
+    return tasks
 
 
 def get_task(db: Session, task_id: str) -> Task | None:
@@ -69,6 +153,16 @@ def cancel_task(db: Session, requester: str, task_id: str | None = None) -> Task
     task = db.get(Task, task_id) if task_id else (list_running_tasks(db, requester) or [None])[0]
     if task is None or task.status not in {"pending", "running"}:
         return None
+
+    if task.work_item_id:
+        from services.pi_workbench_service import cancel_work_item
+
+        cancel_work_item(task.work_item_id)
+        task.status = "cancelled"
+        task.error = "用户取消"
+        db.commit()
+        db.refresh(task)
+        return task
 
     proc = _running_processes.get(task.id)
     if proc and proc.poll() is None:
@@ -206,6 +300,13 @@ def run_agent_task(task_id: str) -> None:
     task = db.get(Task, task_id)
     if task is None:
         db.close()
+        return
+
+    if task.work_item_id:
+        from services.pi_workbench_service import start_work_item
+
+        db.close()
+        start_work_item(task.work_item_id)
         return
 
     started_at = datetime.now().astimezone()

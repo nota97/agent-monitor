@@ -26,6 +26,7 @@ from services.fuyun_snapshot_service import SNAPSHOT_EVENT_KINDS
 from services.redmine_service import resolve_issue
 from services.task_result_service import RESULT_FILE, platform_change_details, platform_change_summary, prepare_task_result, report_deliverables, task_result_summary
 from settings import BASE_DIR, get_settings
+from services.work_item_state import transition_work_item
 
 
 ACTIVE_PROJECT_STATUSES = {"running", "blocked", "review", "sync_failed"}
@@ -482,7 +483,7 @@ def queue_git_delivery(db: Session, item: WorkItem, project: Project) -> None:
 GIT_DELIVERY_RESULT={{"repositories":[{{"path":"相对项目目录的仓库路径，根仓库用 .","commit":"完整提交 SHA"}}]}}
 只有全部相关仓库推送成功才输出此行；没有可提交内容时说明原因，不要输出成功标记。
 """
-    item.status = "queued"
+    transition_work_item(item, "queued", expected={"review"})
     item.error = None
 
 
@@ -549,7 +550,7 @@ def finish_git_delivery(db: Session, item: WorkItem, project: Project, report: s
     for entry in verified:
         add_event(db, item.id, "git_push_completed", f"Agent 已提交并推送 [{entry['path']}] {entry['commit'][:12]}", entry)
     item.next_prompt = None
-    item.status = "review"
+    transition_work_item(item, "review", expected={"running"})
     approve_review(db, item, ReviewApprove(
         resolution_notes=request["resolution_notes"], hours=request["hours"],
         resolve_redmine=request["resolve_redmine"],
@@ -1005,6 +1006,7 @@ def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> di
     blocker = latest_blocker(db, item.id)
     review = latest_review(db, item.id)
     result = task_result_summary(db, item)
+    repair = db.get(WorkItem, blocker.repair_task_id) if blocker and blocker.repair_task_id else None
     return {
         "id": item.id,
         "project_id": item.project_id,
@@ -1045,6 +1047,11 @@ def item_dict(db: Session, item: WorkItem, project: Project | None = None) -> di
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
         "blocker": blocker_dict(blocker) if blocker and blocker.status == "pending" else None,
+        "tooling_repair": {
+            "id": repair.id,
+            "title": repair.title,
+            "status": repair.status,
+        } if repair and blocker and blocker.status == "pending" else None,
         "review": review_dict(review) if review else None,
         "knowledge_usage": knowledge_usage_summary(db, item.id),
     }
@@ -1136,6 +1143,12 @@ def blocker_dict(blocker: Blocker) -> dict:
     return {
         "id": blocker.id,
         "method": blocker.method,
+        "kind": blocker.kind,
+        "owner": blocker.owner,
+        "repair_task_id": blocker.repair_task_id,
+        "source_tool": blocker.source_tool,
+        "error_code": blocker.error_code,
+        "resume_strategy": blocker.resume_strategy,
         "title": blocker.title,
         "message": blocker.message,
         "options": json.loads(blocker.options) if blocker.options else [],
@@ -1382,7 +1395,7 @@ def reject_review(db: Session, item: WorkItem, payload: ReviewReject) -> bool:
         and already_escalated is None
     )
     diagnosis_context = latest_review_escalation_context(db, item.id)
-    item.status = "queued"
+    transition_work_item(item, "queued", expected={"review"})
     item.next_prompt = feedback
     item.error = None
     message = "复核未通过，Pi 已重新排队"
@@ -1431,7 +1444,7 @@ def approve_review(db: Session, item: WorkItem, payload: ReviewApprove) -> None:
         try:
             resolve_issue(item.external_id, notes, hours)
         except Exception as exc:
-            item.status = "sync_failed"
+            transition_work_item(item, "sync_failed", expected={"review"})
             item.error = str(exc)
             review.resolution_notes = notes
             review.hours = hours
@@ -1444,7 +1457,7 @@ def approve_review(db: Session, item: WorkItem, payload: ReviewApprove) -> None:
     review.resolution_notes = notes
     review.hours = hours
     review.decided_at = now
-    item.status = "done"
+    transition_work_item(item, "done", expected={"review", "sync_failed"})
     item.error = None
     item.completed_at = now
     message = "复核通过，任务已完成"

@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import desc
+from sqlalchemy.exc import OperationalError
 
 from contracts import CONTRACT, CONTRACT_PATH
 from database.session import SessionLocal
@@ -22,12 +23,16 @@ from logger import logger
 from models.workbench import Blocker, ExecutionRun, Project, Review, TaskEvent, WorkItem
 from services.codex_scout_service import run_review_escalation as run_codex_escalation_diagnosis
 from services.fuyun_snapshot_service import SNAPSHOT_EVENT_KINDS, snapshot_diff
+from services.fuyun_tooling_service import create_tooling_repair_task, parse_fuyun_failure
 from services.fuyun_verification_service import record_race_requirements, record_verification
 from services.knowledge_capture_service import CAPTURE_RESULT_PREFIX, raw_material_paths, verify_capture_result
 from services.timing_service import delivery_call, delivery_files_state, tool_outcome
 from services.workbench_service import add_event, backfill_acceptance_matrix, build_task_prompt, ensure_work_package, execution_escalation, finish_git_delivery, new_id, pending_git_delivery, prepare_acceptance_matrix, proposed_work_package_path, work_item_executor, work_package_path
 from settings import BASE_DIR, get_settings
 from services.workbench_service import latest_review_escalation_context, pending_review_diagnosis
+from services.runner_identity import RUNNER_ID, api_process, in_runner_process
+from services.runner_ipc import enqueue_runner_command, has_pending_runner_command
+from services.work_item_state import release_work_item_lease, transition_work_item
 
 
 MAX_REVIEW_REPOS = 16
@@ -508,6 +513,8 @@ class PiRuntime:
         self.pending_diagnosis_event_id: int | None = None
         self.diagnosis_lock = threading.Lock()
         self.diagnosis_requests: dict[str, dict] = {}
+        self.heartbeat_stop = threading.Event()
+        self.heartbeat_thread: threading.Thread | None = None
 
     def start(self) -> None:
         command = [
@@ -563,6 +570,8 @@ class PiRuntime:
             self.profile_timer.start()
         threading.Thread(target=self._read_stdout, name=f"pi-out-{self.item_id}", daemon=True).start()
         threading.Thread(target=self._read_stderr, name=f"pi-err-{self.item_id}", daemon=True).start()
+        self.heartbeat_thread = threading.Thread(target=self._heartbeat_loop, name=f"pi-heartbeat-{self.item_id}", daemon=True)
+        self.heartbeat_thread.start()
         if self.execution_profile:
             self.send({"id": "execution-profile-current", "type": "get_state"})
         else:
@@ -589,6 +598,44 @@ class PiRuntime:
                     timer.start()
             self.process.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.process.stdin.flush()
+
+    def _heartbeat_loop(self) -> None:
+        interval = max(5.0, get_settings().workbench.runner_lease_seconds / 3)
+        while not self.heartbeat_stop.wait(interval):
+            try:
+                self._heartbeat()
+            except Exception:
+                # 心跳线程不能因单次数据库或连接异常退出，否则任务会被调度器误判为租约过期。
+                logger.exception("Pi lease heartbeat failed: {}", self.item_id)
+
+    def _heartbeat(self) -> bool:
+        if self.process is None or self.process.poll() is not None:
+            return False
+        for attempt in range(3):
+            db = SessionLocal()
+            try:
+                item = db.get(WorkItem, self.item_id)
+                run = db.get(ExecutionRun, self.run_id)
+                if item is None or item.status not in {"running", "blocked"} or run is None or run.status != "running":
+                    return False
+                timestamp = now()
+                lease_expires = timestamp + timedelta(seconds=get_settings().workbench.runner_lease_seconds)
+                run.heartbeat_at = timestamp
+                run.lease_expires_at = lease_expires
+                item.heartbeat_at = timestamp
+                item.lease_expires_at = lease_expires
+                item.lease_owner = RUNNER_ID
+                db.commit()
+                return True
+            except OperationalError as exc:
+                db.rollback()
+                if "locked" not in str(exc).lower() or attempt == 2:
+                    logger.warning("Pi lease heartbeat could not update: {}", self.item_id)
+                    return False
+                time.sleep(0.2 * (attempt + 1))
+            finally:
+                db.close()
+        return False
 
     def send_diagnosis(self, diagnosis_event_id: int, message: str) -> None:
         request_id = f"diagnosis-{uuid4().hex}"
@@ -751,6 +798,7 @@ class PiRuntime:
             self.process.terminate()
 
     def shutdown(self) -> None:
+        self.heartbeat_stop.set()
         if self.profile_timer:
             self.profile_timer.cancel()
         self.settled = True
@@ -763,7 +811,7 @@ class PiRuntime:
                 run.error = "工作台服务停止"
                 run.ended_at = now()
             if item and item.status == "running":
-                item.status = "queued"
+                transition_work_item(item, "queued", expected={"running"})
                 item.next_prompt = "工作台服务曾停止，请检查当前工作区后继续任务。"
                 add_event(db, item.id, "interrupted", "服务停止，任务将在恢复后重新排队")
             db.commit()
@@ -885,10 +933,21 @@ class PiRuntime:
                     timing["phase"] = "delivery"
                 ended = now()
                 result = event.get("result") or {}
+                result_text = "\n".join(
+                    part.get("text", "")
+                    for part in result.get("content", [])
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+                failure = parse_fuyun_failure(
+                    result_text,
+                    result.get("details") if isinstance(result, dict) else None,
+                    timing.get("tool"),
+                )
                 self._event("tool_finished", f"{timing['tool']} 执行结束", {
                     **timing, "ended_at": ended.isoformat(),
                     "duration_ms": round((ended - datetime.fromisoformat(timing["started_at"])).total_seconds() * 1000),
                     **tool_outcome(result, bool(event.get("isError")), timing["roles"]),
+                    **({"fuyun_failure": failure} if failure else {}),
                 })
             if timing and timing["tool"] == "fuyun_verify":
                 verification = (event.get("result", {}).get("details") or {}).get("fuyun_verification")
@@ -968,7 +1027,9 @@ class PiRuntime:
             return
         if event_type == "extension_error":
             self.last_error = str(event.get("error") or "Pi 扩展执行失败")
-            self._event("warning", self.last_error)
+            failure = parse_fuyun_failure(self.last_error, event.get("details"), event.get("toolName"))
+            payload = {"run_id": self.run_id, "fuyun_failure": failure} if failure else {"run_id": self.run_id}
+            self._event("warning", self.last_error, payload)
             return
         if event_type == "agent_settled":
             self._complete()
@@ -990,7 +1051,7 @@ class PiRuntime:
                 options=json.dumps(event.get("options") or [], ensure_ascii=False),
             )
             db.add(blocker)
-            item.status = "blocked"
+            transition_work_item(item, "blocked", expected={"running"})
             add_event(db, item.id, "blocked", blocker.title, {"blocker_id": blocker.id})
             db.commit()
             _notify(_blocker_notification(item, blocker), telegram=True)
@@ -998,6 +1059,7 @@ class PiRuntime:
             db.close()
 
     def _event(self, kind: str, message: str, payload: dict | None = None) -> None:
+        self._heartbeat()
         if kind in SNAPSHOT_EVENT_KINDS and self.work_package_path and payload:
             audit_path, target = payload.get("audit_path"), payload.get("target")
             if audit_path and target:
@@ -1010,6 +1072,11 @@ class PiRuntime:
                 record_verification(db, self.item_id, payload or {}, Path(self.work_package_path) if self.work_package_path else None)
             else:
                 add_event(db, self.item_id, kind, message, payload)
+            failure = (payload or {}).get("fuyun_failure")
+            if kind == "warning" and isinstance(failure, dict):
+                item = db.get(WorkItem, self.item_id)
+                if item is not None:
+                    create_tooling_repair_task(db, item, self.run_id, failure)
             if kind == "tool_finished" and (payload or {}).get("tool") in {"fuyun_write", "fuyun_batch_apply", "fuyun_verify", "fuyun_verify_pending"}:
                 try:
                     record_race_requirements(db, self.item_id, Path(self.work_package_path) if self.work_package_path else None)
@@ -1045,6 +1112,8 @@ class PiRuntime:
             run = db.get(ExecutionRun, self.run_id)
             if item is None or run is None:
                 return
+            if run.status != "running" or item.status not in {"running", "blocked"}:
+                return
             if not _is_current_runtime(self.item_id, self):
                 run.status = "interrupted"
                 run.error = "同一任务已有新的 Pi 会话"
@@ -1057,7 +1126,7 @@ class PiRuntime:
                 .first()
             )
             if pending:
-                item.status = "blocked"
+                transition_work_item(item, "blocked", expected={"running"})
                 db.commit()
                 return
             if self.last_message_error:
@@ -1072,6 +1141,7 @@ class PiRuntime:
                         run.final_text = self.final_text
                         run.ended_at = now()
                         self.settled = True
+                        self.heartbeat_stop.set()
                         db.commit()
                     else:
                         db.rollback()
@@ -1080,7 +1150,11 @@ class PiRuntime:
                 run.status = "success"
                 run.final_text = self.final_text
                 run.ended_at = now()
+                run.heartbeat_at = None
+                run.lease_expires_at = None
+                release_work_item_lease(item)
                 self.settled = True
+                self.heartbeat_stop.set()
                 db.commit()
                 _notify(f"任务《{item.title}》代码已提交并推送，任务完成", telegram=True)
                 threading.Thread(target=capture_knowledge, args=(item.id,), daemon=True).start()
@@ -1111,6 +1185,7 @@ class PiRuntime:
                 if self.work_mode == "delivery" or (report_path.is_file() and BEGIN in report_path.read_text(encoding="utf-8")):
                     prepared_summary = prepare_delivery(db, item, self.project, run.id).get("summary")
             self.settled = True
+            self.heartbeat_stop.set()
             if self.work_mode == "investigate":
                 stat, changed_files, diff = "只读探索任务，未收集 Git 复核差异。", "", ""
             else:
@@ -1128,20 +1203,23 @@ class PiRuntime:
             run.status = "success"
             run.final_text = final_text
             run.ended_at = now()
+            run.heartbeat_at = None
+            run.lease_expires_at = None
             item.result_summary = final_text
             item.diff_summary = stat
             item.changed_files = changed_files
             item.next_prompt = None
             item.error = gateway_warning
+            release_work_item_lease(item)
             if self.work_mode == "investigate":
-                item.status = "done"
+                transition_work_item(item, "done", expected={"running"})
                 item.completed_at = now()
                 add_event(db, item.id, "completed", "探索任务已完成，无需人工复核")
                 db.commit()
                 _notify(f"探索任务《{item.title}》已完成")
                 return
 
-            item.status = "review"
+            transition_work_item(item, "review", expected={"running"})
             db.add(
                 Review(
                     id=new_id(),
@@ -1211,13 +1289,14 @@ class PiRuntime:
             item = db.get(WorkItem, self.item_id)
             run = db.get(ExecutionRun, self.run_id)
             if item and _is_current_runtime(self.item_id, self):
-                item.error = error[:12000]
-                if _is_gateway_failure(error) and not pending_git_delivery(db, item):
+                if item.status == "running":
+                    item.error = error[:12000]
+                if item.status == "running" and _is_gateway_failure(error) and not pending_git_delivery(db, item):
                     summary = (
                         f"Pi 执行未完成：网关连接失败（session {self.session_id}）。\n"
                         "Pi 已耗尽本轮连接重试，任务已转入复核；请确认网关恢复后使用“继承经验，开启新会话”。"
                     )
-                    item.status = "review"
+                    transition_work_item(item, "review", expected={"running"})
                     item.result_summary = summary
                     item.diff_summary = "未生成完成报告：Pi 网关连接失败。"
                     db.add(
@@ -1232,13 +1311,16 @@ class PiRuntime:
                     )
                     add_event(db, item.id, "gateway_failed", "Pi 网关连接多次失败，已转入待复核", {"error": error[:2000], "session_id": self.session_id})
                     add_event(db, item.id, "review_ready", "网关连接失败，任务等待复核或新会话重启")
-                else:
-                    item.status = "failed"
+                elif item.status == "running":
+                    transition_work_item(item, "failed", expected={"running"})
                     add_event(db, item.id, "failed", "Pi 执行失败", {"error": error[:2000]})
-            if run:
+            if run and run.status == "running":
                 run.status = "failed"
                 run.error = error[:12000]
                 run.ended_at = now()
+                run.heartbeat_at = None
+                run.lease_expires_at = None
+                release_work_item_lease(item)
             db.commit()
             if item and item.status == "review" and _is_gateway_failure(error):
                 _notify(f"任务《{item.title}》网关连接多次失败，已进入待复核列表", telegram=True)
@@ -1278,6 +1360,28 @@ def _blocker_notification(item: WorkItem, blocker: Blocker) -> str:
 
 _runtime_lock = threading.Lock()
 _runtimes: dict[str, PiRuntime] = {}
+
+
+def process_runner_command(command: str, item_id: str | None, payload: dict) -> None:
+    """Execute a command received from the API process inside the Runner process."""
+    if command == "pi_start":
+        start_work_item(str(item_id))
+    elif command == "pi_cancel":
+        cancel_work_item(str(item_id))
+    elif command == "blocker_response":
+        respond_to_blocker(str(payload["blocker_id"]), bool(payload.get("approved")), payload.get("value"))
+    elif command == "work_item_supplement":
+        send_work_item_supplement(str(item_id), str(payload.get("message") or ""))
+    elif command == "pi_reload":
+        reload_pi_resources(str(item_id))
+    elif command == "pi_restart":
+        restart_pi_runtime(str(item_id))
+    elif command == "pi_new_session":
+        restart_pi_in_new_session(str(item_id))
+    elif command == "pi_retry":
+        retry_failed_item(str(item_id))
+    else:
+        raise ValueError(f"未知 Runner 命令：{command}")
 
 
 def _is_current_runtime(item_id: str, runtime: PiRuntime) -> bool:
@@ -1466,6 +1570,10 @@ def _execution_prompt(db, item: WorkItem, project: Project, delivery: dict | Non
 
 
 def start_work_item(item_id: str) -> None:
+    if api_process() and not in_runner_process():
+        if not has_pending_runner_command("pi_start", item_id):
+            enqueue_runner_command("pi_start", item_id)
+        return
     db = SessionLocal()
     runtime: PiRuntime | None = None
     try:
@@ -1480,14 +1588,17 @@ def start_work_item(item_id: str) -> None:
         )
         if existing_run:
             # Repair a queue/run mismatch without creating another execution run.
-            item.status = "running"
+            transition_work_item(item, "running", expected={"queued", "running"}, lease_owner=RUNNER_ID)
             item.session_id = existing_run.session_id
             db.commit()
             return
         with _runtime_lock:
             existing_runtime = _runtimes.get(item.id)
         if existing_runtime:
-            return
+            # 任务已经重新排队时，内存中的旧 runtime 可能仍然存活。先安全终止它，
+            # 再创建本轮唯一 run，避免调度器反复投递 pi_start 却始终留在 queued。
+            existing_runtime.stop_for_restart()
+            _remove_runtime(item.id, existing_runtime)
         if not _claim_queued_work_item(db, item_id):
             return
         db.commit()
@@ -1496,7 +1607,7 @@ def start_work_item(item_id: str) -> None:
             return
         project = db.get(Project, item.project_id)
         if project is None or not Path(project.repo_path).is_dir():
-            item.status = "failed"
+            transition_work_item(item, "failed", expected={"running"})
             item.error = "项目目录不存在"
             db.commit()
             return
@@ -1510,7 +1621,16 @@ def start_work_item(item_id: str) -> None:
         run_id = new_id()
         prompt, diagnosis_event = _execution_prompt(db, item, project, delivery)
         started_at = now()
-        run = ExecutionRun(id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=started_at)
+        run = ExecutionRun(
+            id=run_id,
+            work_item_id=item.id,
+            session_id=session_id,
+            prompt=prompt,
+            started_at=started_at,
+            runner_id=RUNNER_ID,
+            heartbeat_at=started_at,
+            lease_expires_at=started_at + timedelta(seconds=get_settings().workbench.runner_lease_seconds),
+        )
         db.add(run)
         baseline = _record_review_baseline(db, item, project) if item.mode != "investigate" and not delivery else None
         add_event(db, item.id, "started", "Pi 已领取任务并开始执行", {"run_id": run.id, "executor": executor})
@@ -1530,7 +1650,7 @@ def start_work_item(item_id: str) -> None:
         logger.exception("Failed to start work item: {}", item_id)
         item = db.get(WorkItem, item_id)
         if item:
-            item.status = "failed"
+            transition_work_item(item, "failed", expected={"running"})
             item.error = str(exc)
             add_event(db, item.id, "failed", "无法启动任务执行器", {"error": str(exc)})
             db.commit()
@@ -1540,11 +1660,16 @@ def start_work_item(item_id: str) -> None:
 
 
 def respond_to_blocker(blocker_id: str, approved: bool, value: str | None) -> None:
+    if api_process() and not in_runner_process():
+        enqueue_runner_command("blocker_response", payload={"blocker_id": blocker_id, "approved": approved, "value": value})
+        return
     db = SessionLocal()
     try:
         blocker = db.get(Blocker, blocker_id)
         if blocker is None or blocker.status != "pending":
             raise ValueError("阻塞项不存在或已处理")
+        if blocker.kind == "tooling_defect":
+            raise ValueError("Fuyun 工具阻塞不能直接允许，请等待修复任务完成后恢复")
         item = db.get(WorkItem, blocker.work_item_id)
         if item is None:
             raise ValueError("任务不存在")
@@ -1552,9 +1677,9 @@ def respond_to_blocker(blocker_id: str, approved: bool, value: str | None) -> No
             runtime = _runtimes.get(item.id)
         if runtime:
             runtime.respond(blocker, approved, value)
-            item.status = "running"
+            transition_work_item(item, "running", expected={"blocked"}, lease_owner=RUNNER_ID)
         else:
-            item.status = "queued"
+            transition_work_item(item, "queued", expected={"blocked"})
             item.session_id = uuid4().hex
             decision = value or ("用户已允许该操作" if approved else "用户拒绝了该操作")
             item.next_prompt = f"服务重启后恢复阻塞任务。此前请求：{blocker.title}。用户处理结果：{decision}。"
@@ -1567,7 +1692,34 @@ def respond_to_blocker(blocker_id: str, approved: bool, value: str | None) -> No
         db.close()
 
 
+def cancel_work_item(item_id: str) -> None:
+    if api_process() and not in_runner_process():
+        enqueue_runner_command("pi_cancel", item_id)
+        return
+    db = SessionLocal()
+    try:
+        item = db.get(WorkItem, item_id)
+        if item is None:
+            raise ValueError("任务不存在")
+        with _runtime_lock:
+            runtime = _runtimes.get(item_id)
+        if runtime:
+            runtime.abort()
+        if item.status in {"queued", "running", "blocked", "review"}:
+            transition_work_item(item, "failed", expected={item.status})
+            item.error = "用户取消"
+            item.next_prompt = None
+            release_work_item_lease(item)
+            add_event(db, item.id, "cancelled", "用户取消任务")
+        db.commit()
+    finally:
+        db.close()
+
+
 def send_work_item_supplement(item_id: str, message: str) -> None:
+    if api_process() and not in_runner_process():
+        enqueue_runner_command("work_item_supplement", item_id, {"message": message})
+        return
     supplement = message.strip()
     if not supplement:
         raise ValueError("补充信息不能为空")
@@ -1654,6 +1806,9 @@ def refresh_review_report(item_id: str) -> bool:
 
 
 def reload_pi_resources(item_id: str) -> None:
+    if api_process() and not in_runner_process():
+        enqueue_runner_command("pi_reload", item_id)
+        return
     db = SessionLocal()
     try:
         item = db.get(WorkItem, item_id)
@@ -1673,6 +1828,9 @@ def reload_pi_resources(item_id: str) -> None:
 
 
 def restart_pi_runtime(item_id: str) -> None:
+    if api_process() and not in_runner_process():
+        enqueue_runner_command("pi_restart", item_id)
+        return
     db = SessionLocal()
     old_runtime: PiRuntime | None = None
     new_runtime: PiRuntime | None = None
@@ -1713,7 +1871,7 @@ def restart_pi_runtime(item_id: str) -> None:
             blocker.response = "Pi 已安全重启"
             blocker.resolved_at = now()
 
-        item.status = "running"
+        transition_work_item(item, "running", expected={"blocked", "running"}, lease_owner=RUNNER_ID)
         item.error = None
         item.next_prompt = "Pi 已安全重启。请检查当前工作区和会话上下文，继续完成任务，并重新验证可能中断的操作。"
         delivery = pending_git_delivery(db, item)
@@ -1723,7 +1881,11 @@ def restart_pi_runtime(item_id: str) -> None:
         run_id = new_id()
         prompt, diagnosis_event = _execution_prompt(db, item, project, delivery)
         item.next_prompt = None
-        run = ExecutionRun(id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt, started_at=now())
+        run = ExecutionRun(
+            id=run_id, work_item_id=item.id, session_id=session_id, prompt=prompt,
+            started_at=now(), runner_id=RUNNER_ID, heartbeat_at=item.heartbeat_at,
+            lease_expires_at=item.lease_expires_at,
+        )
         db.add(run)
         baseline = _record_review_baseline(db, item, project) if item.mode != "investigate" and not delivery else None
         add_event(db, item.id, "pi_restarted", "Pi 已安全重启并继续原会话", {"run_id": run.id})
@@ -1754,7 +1916,7 @@ def restart_pi_runtime(item_id: str) -> None:
             _remove_runtime(item_id, old_runtime)
         item = db.get(WorkItem, item_id)
         if item and old_runtime is not None:
-            item.status = "failed"
+            transition_work_item(item, "failed", expected={"running", "blocked"})
             item.error = str(exc)
             add_event(db, item.id, "failed", "Pi 安全重启失败", {"error": str(exc)})
             db.commit()
@@ -1764,6 +1926,9 @@ def restart_pi_runtime(item_id: str) -> None:
 
 
 def restart_pi_in_new_session(item_id: str) -> None:
+    if api_process() and not in_runner_process():
+        enqueue_runner_command("pi_new_session", item_id)
+        return
     """Queue a fresh Pi session while retaining task records and pending feedback."""
     db = SessionLocal()
     runtime: PiRuntime | None = None
@@ -1803,7 +1968,7 @@ def restart_pi_in_new_session(item_id: str) -> None:
             entry.decided_at = now()
         previous_session_id = item.session_id
         item.session_id = uuid4().hex
-        item.status = "queued"
+        transition_work_item(item, "queued", expected={"running", "blocked", "review", "failed"})
         item.error = None
         continuation = "用户要求开启全新 session；继承任务记录和改动经验，从当前工作区核对进度后继续。"
         if continuation not in (item.next_prompt or ""):
@@ -1817,6 +1982,9 @@ def restart_pi_in_new_session(item_id: str) -> None:
 
 
 def retry_failed_item(item_id: str) -> None:
+    if api_process() and not in_runner_process():
+        enqueue_runner_command("pi_retry", item_id)
+        return
     db = SessionLocal()
     try:
         item = db.get(WorkItem, item_id)
@@ -1835,7 +2003,7 @@ def retry_failed_item(item_id: str) -> None:
         if previous_context:
             queued = queued.replace(previous_context, "", 1).strip()
         item.next_prompt = f"{queued}\n\n{continuation}" if queued else continuation
-        item.status = "queued"
+        transition_work_item(item, "queued", expected={"failed"})
         item.error = None
         add_event(db, item.id, "retried", "任务已重新加入队列", {"continuation": continuation})
         db.commit()

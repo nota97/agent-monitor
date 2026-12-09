@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import ContextManager, Protocol
 
@@ -13,6 +13,9 @@ from database.session import SessionLocal
 from logger import logger
 from models.workbench import ExecutionRun, Project, WorkItem, now
 from services.workbench_service import add_event, new_id
+from services.runner_identity import RUNNER_ID
+from settings import get_settings
+from services.work_item_state import transition_work_item
 
 
 @dataclass(frozen=True)
@@ -23,18 +26,35 @@ class AgentExecutor:
 
 
 def claim_queued_work_item(db, item_id: str) -> bool:
-    return db.execute(
+    result = db.execute(
         update(WorkItem)
         .where(WorkItem.id == item_id, WorkItem.status == "queued")
-        .values(status="running", error=None)
+        .values(
+            status="running",
+            error=None,
+            state_version=WorkItem.state_version + 1,
+            lease_owner=RUNNER_ID,
+            heartbeat_at=now(),
+            lease_expires_at=now() + timedelta(seconds=get_settings().workbench.runner_lease_seconds),
+        )
     ).rowcount == 1
+    return result == 1
 
 
 def queue_conversation_message(db, item_id: str, message: str) -> bool:
     return db.execute(
         update(WorkItem)
         .where(WorkItem.id == item_id, WorkItem.mode == "conversation", WorkItem.status.in_(("review", "done", "failed")))
-        .values(status="queued", next_prompt=message, error=None, completed_at=None)
+        .values(
+            status="queued",
+            next_prompt=message,
+            error=None,
+            completed_at=None,
+            state_version=WorkItem.state_version + 1,
+            lease_owner=None,
+            heartbeat_at=None,
+            lease_expires_at=None,
+        )
     ).rowcount == 1
 
 
@@ -47,7 +67,14 @@ def complete_conversation(db, item_id: str, review_updated_at: datetime) -> bool
             WorkItem.status == "review",
             WorkItem.updated_at == review_updated_at,
         )
-        .values(status="done", completed_at=now())
+        .values(
+            status="done",
+            completed_at=now(),
+            state_version=WorkItem.state_version + 1,
+            lease_owner=None,
+            heartbeat_at=None,
+            lease_expires_at=None,
+        )
     ).rowcount == 1
 
 
@@ -147,7 +174,7 @@ class ConversationExecutor:
                 run.final_text = text or None
                 run.error = error
                 run.ended_at = timestamp
-            item.status = "review" if status == "success" else "failed"
+            transition_work_item(item, "review" if status == "success" else "failed", expected={"running"})
             item.completed_at = None
             item.error = error
             if text:

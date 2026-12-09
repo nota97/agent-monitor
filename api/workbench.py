@@ -9,13 +9,14 @@ from sqlalchemy.orm import Session
 
 from database.session import get_db
 from models.workbench import ExecutionRun, Project, TaskEvent, WorkItem
-from schemas import BlockerResponse, ConversationComplete, DeliveryPrepareRequest, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, WorkItemCreate, WorkItemImport, WorkItemModuleUpdate, WorkItemSupplement
+from schemas import BlockerResponse, ConversationComplete, DeliveryPrepareRequest, KnowledgeAdoptRequest, KnowledgeReadRequest, KnowledgeScoutReport, KnowledgeSearchRequest, ProjectCreate, ProjectTemplateCreate, ReviewApprove, ReviewReject, ToolingResumeRequest, WorkItemCreate, WorkItemImport, WorkItemModuleUpdate, WorkItemSupplement
 from services.agent_workbench_service import complete_conversation, queue_conversation_message
 from services.delivery_service import prepare_delivery
 from services.task_result_service import RESULT_FILE, latest_task_result, load_task_result
 from services.knowledge_query_service import read_knowledge, search_knowledge, validate_knowledge_path
 from services.pi_workbench_service import capture_knowledge, refresh_review_report, reload_pi_resources, respond_to_blocker, restart_pi_in_new_session, restart_pi_runtime, retry_failed_item, schedule_codex_escalation, send_work_item_supplement
 from services.redmine_service import RedmineError, fetch_attachment
+from services.fuyun_tooling_service import resume_after_tooling_repair
 from services.timing_service import item_timing
 from services.workbench_service import (
     WorkItemImportConflict,
@@ -175,7 +176,7 @@ def mark_conversation_complete(item_id: str, payload: ConversationComplete, db: 
 
 
 @router.get("/api/workbench/items/{item_id}/files")
-def work_item_file(item_id: str, path: str, db: Session = Depends(get_db)) -> FileResponse:
+def work_item_file(item_id: str, path: str, download: bool = False, db: Session = Depends(get_db)) -> FileResponse:
     item, project = _knowledge_item(item_id, db)
     package = work_package_path(item, project)
     relative = Path(path)
@@ -187,7 +188,7 @@ def work_item_file(item_id: str, path: str, db: Session = Depends(get_db)) -> Fi
     # 文本在新标签直接阅读，其余成果下载；不执行工作包中的 HTML/JS。
     text = file.suffix.lower() in {".md", ".txt", ".json", ".sql", ".csv", ".log"}
     return FileResponse(file, media_type="text/plain; charset=utf-8" if text else "application/octet-stream",
-                        filename=file.name, content_disposition_type="inline" if text else "attachment",
+                        filename=file.name, content_disposition_type="attachment" if download else ("inline" if text else "attachment"),
                         headers={"X-Content-Type-Options": "nosniff"})
 
 
@@ -439,7 +440,7 @@ def update_work_item_module(item_id: str, payload: WorkItemModuleUpdate, db: Ses
 
 
 @router.get("/api/workbench/items/{item_id}/attachments/{attachment_id}")
-def work_item_attachment(item_id: str, attachment_id: int, db: Session = Depends(get_db)) -> FileResponse:
+def work_item_attachment(item_id: str, attachment_id: int, download: bool = False, db: Session = Depends(get_db)) -> FileResponse:
     item = db.get(WorkItem, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -453,6 +454,8 @@ def work_item_attachment(item_id: str, attachment_id: int, db: Session = Depends
     return FileResponse(
         path,
         media_type=attachment["content_type"],
+        filename=attachment["filename"] if download else None,
+        content_disposition_type="attachment" if download else "inline",
         headers={"Cache-Control": "private, max-age=3600"},
     )
 
@@ -519,6 +522,21 @@ def answer_blocker(blocker_id: str, payload: BlockerResponse) -> dict[str, bool]
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"success": True}
+
+
+@router.post("/api/workbench/items/{item_id}/tooling/resume")
+def resume_tooling_blocked_item(
+    item_id: str,
+    payload: ToolingResumeRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, bool | str]:
+    try:
+        item = resume_after_tooling_repair(db, item_id, payload.repair_task_id)
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, "item_id": item.id}
 
 
 @router.post("/api/workbench/items/{item_id}/supplement")

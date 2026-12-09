@@ -73,3 +73,8 @@ workbench:
   review_image_retention_days: 30
   work_package_archive_days: 7
   knowledge_base_path: /Users/gali/GALIXXX
+  fuyun_tooling_enabled: true
+  fuyun_tooling_project_name: Fuyun Tooling
+  fuyun_tooling_repo_path: /Users/gali/JobProjects/wx/agent-monitor
+  runner_lease_seconds: 45
+  runner_poll_seconds: 1

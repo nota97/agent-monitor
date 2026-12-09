@@ -2167,6 +2167,131 @@ def test_start_work_item_reuses_existing_running_run(tmp_path, monkeypatch):
     assert db.query(ExecutionRun).filter_by(work_item_id=item_id).count() == 1
 
 
+def test_start_work_item_replaces_stale_runtime_after_retry(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Stale Runtime", repo_path=str(tmp_path))
+    item = WorkItem(id="item-stale-runtime", project_id=1, title="清理旧 runtime", status="queued", session_id="same-session")
+    old_run = ExecutionRun(
+        id="run-stale-runtime",
+        work_item_id=item.id,
+        session_id=item.session_id,
+        prompt="旧执行",
+        status="interrupted",
+        error="Runner 租约已过期",
+    )
+    db.add_all([project, item, old_run])
+    db.commit()
+    item_id = item.id
+    old_run_id = old_run.id
+    db.close()
+
+    class StaleRuntime:
+        run_id = old_run_id
+
+        def __init__(self):
+            self.stopped = False
+
+        def stop_for_restart(self):
+            self.stopped = True
+
+    stale = StaleRuntime()
+    started = []
+
+    class NewRuntime:
+        def __init__(self, *args, **kwargs):
+            self.run_id = args[1]
+
+        def start(self):
+            started.append(self)
+
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    monkeypatch.setattr(pi_workbench_service, "_runtimes", {item_id: stale})
+    monkeypatch.setattr(pi_workbench_service, "PiRuntime", NewRuntime)
+
+    pi_workbench_service.start_work_item(item_id)
+
+    with factory() as db:
+        refreshed = db.get(WorkItem, item_id)
+        runs = db.query(ExecutionRun).filter_by(work_item_id=item_id).all()
+    assert stale.stopped is True
+    assert refreshed.status == "running"
+    assert len(runs) == 2
+    assert runs[-1].status == "running"
+    assert started and started[-1].run_id == runs[-1].id
+
+
+def test_pi_heartbeat_retries_sqlite_lock_without_dying(monkeypatch):
+    from types import SimpleNamespace
+    from sqlalchemy.exc import OperationalError
+    from services import pi_workbench_service
+
+    item = SimpleNamespace(status="running", heartbeat_at=None, lease_expires_at=None, lease_owner=None)
+    run = SimpleNamespace(status="running", heartbeat_at=None, lease_expires_at=None)
+    attempts = {"commit": 0, "sleep": 0}
+
+    class LockedSession:
+        def get(self, model, _key):
+            return item if model is WorkItem else run
+
+        def commit(self):
+            attempts["commit"] += 1
+            if attempts["commit"] < 3:
+                raise OperationalError("UPDATE", {}, RuntimeError("database is locked"))
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", LockedSession)
+    monkeypatch.setattr(pi_workbench_service.time, "sleep", lambda _seconds: attempts.__setitem__("sleep", attempts["sleep"] + 1))
+    runtime = pi_workbench_service.PiRuntime("item", "run", Project(repo_path="/tmp"), "session", "prompt")
+    runtime.process = SimpleNamespace(poll=lambda: None)
+
+    assert runtime._heartbeat() is True
+    assert attempts == {"commit": 3, "sleep": 2}
+
+
+def test_stale_runtime_failure_preserves_requeued_state(tmp_path, monkeypatch):
+    from services import pi_workbench_service
+
+    factory = make_session_factory()
+    db = factory()
+    project = Project(name="Stale Failure", repo_path=str(tmp_path))
+    item = WorkItem(id="item-stale-failure", project_id=1, title="旧 runtime 退出", status="queued", next_prompt="继续执行")
+    run = ExecutionRun(
+        id="run-stale-failure",
+        work_item_id=item.id,
+        session_id="stale-session",
+        prompt="旧执行",
+        status="interrupted",
+        error="Runner 租约已过期",
+    )
+    db.add_all([project, item, run])
+    db.commit()
+    item_id = item.id
+    run_id = run.id
+    session_id = run.session_id
+    db.close()
+
+    monkeypatch.setattr(pi_workbench_service, "SessionLocal", factory)
+    runtime = pi_workbench_service.PiRuntime(item_id, run_id, project, session_id, "旧执行")
+    monkeypatch.setattr(pi_workbench_service, "_runtimes", {item_id: runtime})
+
+    runtime._fail("Pi 进程退出")
+
+    with factory() as db:
+        refreshed = db.get(WorkItem, item_id)
+        stale_run = db.get(ExecutionRun, run_id)
+    assert refreshed.status == "queued"
+    assert refreshed.next_prompt == "继续执行"
+    assert stale_run.status == "interrupted"
+
+
 def test_recover_pauses_repeated_service_restart_recovery(tmp_path, monkeypatch):
     from services.workbench_scheduler import WorkbenchScheduler
 
@@ -2194,6 +2319,43 @@ def test_recover_pauses_repeated_service_restart_recovery(tmp_path, monkeypatch)
     assert recovered.status == "blocked"
     assert "连续恢复失败" in recovered.error
     assert db.query(TaskEvent).filter_by(work_item_id=item_id, kind="recovery_blocked").count() == 1
+
+
+def test_scheduler_preserves_live_pi_lease_across_api_restart(tmp_path, monkeypatch):
+    from models.workbench import now
+    from services import workbench_scheduler
+
+    factory = make_session_factory()
+    monkeypatch.setattr(workbench_scheduler, "SessionLocal", factory)
+    timestamp = now()
+    with factory.begin() as db:
+        project = Project(name="Lease Recovery", repo_path=str(tmp_path))
+        db.add(project)
+        db.flush()
+        db.add(WorkItem(id="pi-item", project_id=project.id, title="Pi 任务", status="running",
+                        lease_owner="independent-runner", lease_expires_at=timestamp + timedelta(minutes=1)))
+        db.add(WorkItem(id="codex-item", project_id=project.id, title="Codex 任务", status="running",
+                        executor="codex", mode="conversation"))
+        db.flush()
+        db.add(ExecutionRun(id="pi-run", work_item_id="pi-item", session_id="pi-session", prompt="test",
+                            runner_id="independent-runner", lease_expires_at=timestamp + timedelta(minutes=1)))
+        db.add(ExecutionRun(id="codex-run", work_item_id="codex-item", session_id="codex-session", prompt="test"))
+
+    scheduler = workbench_scheduler.WorkbenchScheduler()
+    scheduler._recover_expired_leases()
+    with factory() as db:
+        assert db.get(ExecutionRun, "codex-run").status == "running"
+    scheduler._recover()
+    with factory.begin() as db:
+        assert db.get(WorkItem, "pi-item").status == "running"
+        run = db.get(ExecutionRun, "pi-run")
+        assert run.status == "running"
+        run.lease_expires_at = timestamp - timedelta(seconds=1)
+
+    scheduler._recover_expired_leases()
+    with factory() as db:
+        assert db.get(ExecutionRun, "pi-run").status == "interrupted"
+        assert db.get(WorkItem, "pi-item").status == "failed"
 
 
 def test_item_events_fold_repeated_service_recovery_runs(tmp_path):

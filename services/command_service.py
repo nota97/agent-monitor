@@ -13,7 +13,7 @@ from services.process_service import get_agent_status
 from services.screenshot_service import capture_desktop, capture_window
 from services.security_service import is_allowed_user
 from services.state_service import get_agent_session, get_work_dir, set_agent_session, set_work_dir
-from services.task_service import cancel_task, create_task, list_running_tasks, list_tasks, run_claude_task
+from services.task_service import cancel_task, list_running_tasks, list_tasks, submit_legacy_task
 
 HELP_TEXT = """📟 Agent Monitor
 ━━━━━━━━━━━━━━
@@ -250,8 +250,7 @@ def handle_wechat_command(user_id: str, command: str, db: Session, background_ta
         prefix = f"{agent_name} "
         if text.startswith(prefix):
             prompt = text.removeprefix(prefix).strip()
-            task = create_task(db, agent_name, prompt, user_id)
-            background_tasks.add_task(run_claude_task, task.id)
+            task = submit_legacy_task(db, agent_name, prompt, user_id)
             return WechatCommandOut(content=f"🚀 {display_name}任务已提交\n{divider()}\n任务ID  {task.id}\n状态    pending\n内容    {truncate_text(prompt, 500)}")
 
     return WechatCommandOut(content="❓ 未知命令\n发送“帮助”查看命令列表")

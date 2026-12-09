@@ -14,6 +14,13 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
 const snake = (name) => name.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`);
 const quote = (name) => `"${identifier(name)}"`;
 const message = (text) => ({ content: [{ type: "text", text }] });
+function fuyunToolError(code, text, details = {}) {
+	const failure = { error_code: code, message: text, ...details };
+	const error = new Error(`[FUYUN_TOOL_ERROR]${JSON.stringify(failure)} ${text}`);
+	error.code = code;
+	error.fuyun_failure = failure;
+	return error;
+}
 function identifier(value) {
 	if (typeof value !== "string" || !/^[a-z][a-z0-9_]{0,62}$/.test(value)) throw new Error("名称须为不超过63字节的小写标识符");
 	return value;
@@ -364,7 +371,14 @@ export function registerFuyunSchema(pi, Type, deps) {
 						const target = `${params.action === "er" ? "object" : "table"}:${params.action === "unique" ? state.tableId : state.id}`;
 						ctx?.ui?.notify?.(`[Fuyun 创建完成] ${target}；审计：${auditPath}`, "info");
 						return message(`[Fuyun 创建完成] ${params.action} ${target} 已通过结构回读。\n审计：${auditPath}${state.plan ? `\nLiquibase脚本（需纳入项目变更集）：${state.plan.sqlPath}` : ""}`);
-					} catch (error) {
+						} catch (error) {
+							const errorText = String(error?.message || error);
+							const toolingError = !errorText.startsWith("[FUYUN_TOOL_ERROR]") && /回读/.test(errorText)
+								? fuyunToolError(/接口/.test(errorText) ? "FUYUN_READBACK_ENDPOINT_MISSING" : "FUYUN_CONTRACT_MISMATCH", errorText, {
+									tool: "fuyun_schema", operation: params.action, resume_strategy: "readback_only", safe_to_resume: true,
+								})
+								: error;
+							if (toolingError !== error) error = toolingError;
 						if (state.status === "complete") state.status = "pending";
 						state.error = error.message; state.errorCode = error.code; save();
 						if (state.status === "pending") ctx?.ui?.notify?.(`[Fuyun 创建待回读] schema:${name}；审计：${auditPath}`, "warning");

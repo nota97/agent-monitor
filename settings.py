@@ -69,6 +69,11 @@ class WorkbenchConfig(BaseModel):
     review_image_retention_days: int = 30
     work_package_archive_days: int = 7
     knowledge_base_path: str = str(Path.home() / "GALIXXX")
+    fuyun_tooling_enabled: bool = True
+    fuyun_tooling_project_name: str = "Fuyun Tooling"
+    fuyun_tooling_repo_path: str = str(BASE_DIR)
+    runner_lease_seconds: int = Field(default=45, ge=15, le=3600)
+    runner_poll_seconds: float = Field(default=1.0, gt=0.1, le=30)
 
 
 class Settings(BaseModel):

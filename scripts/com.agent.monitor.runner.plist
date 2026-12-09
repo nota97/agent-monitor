@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agent.monitor.runner</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__AGENT_MONITOR_DIR__/.venv/bin/python</string>
+    <string>__AGENT_MONITOR_DIR__/scripts/runner.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__AGENT_MONITOR_DIR__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AGENT_MONITOR_PROCESS_ROLE</key>
+    <string>runner</string>
+    <key>PYTHONPATH</key>
+    <string>__AGENT_MONITOR_DIR__</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__AGENT_MONITOR_DIR__/logs/runner.launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__AGENT_MONITOR_DIR__/logs/runner.launchd.err.log</string>
+</dict>
+</plist>

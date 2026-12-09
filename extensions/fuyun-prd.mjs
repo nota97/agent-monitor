@@ -17,6 +17,13 @@ const READ_APIS = new Map([
 const MAX_BYTES = 1024 * 1024;
 const SECRET_KEY = /token|authorization|password|passwd|secret|cookie|api[_-]?key/i;
 const PAGE_SIZE = /^(?:pageSize|size|limit)$/i;
+function fuyunToolError(code, message, details = {}) {
+  const failure = { error_code: code, message, ...details };
+  const error = new Error(`[FUYUN_TOOL_ERROR]${JSON.stringify(failure)} ${message}`);
+  error.code = code;
+  error.fuyun_failure = failure;
+  return error;
+}
 
 export function normalizePrdBase(raw) {
   const url = new URL(raw.trim());
@@ -191,7 +198,9 @@ export function preparePrdRequest(base, params) {
   }
   const parsed = new URL(endpoint, 'https://prd.invalid');
   const method = params.method || (params.query_payload === undefined ? 'GET' : 'POST');
-  if (READ_APIS.get(parsed.pathname) !== method) throw new Error('该接口或请求方法不在生产业务只读白名单内');
+  if (READ_APIS.get(parsed.pathname) !== method) throw fuyunToolError('FUYUN_ALLOWLIST_MISSING', '该接口或请求方法不在生产业务只读白名单内', {
+    tool: 'fuyun_prd', endpoint: parsed.pathname, method, resume_strategy: 'readback_only', safe_to_resume: true,
+  });
   for (const [key, value] of parsed.searchParams) {
     if (SECRET_KEY.test(key)) throw new Error('查询参数中不能包含凭证');
     checkPageSize(key, value);

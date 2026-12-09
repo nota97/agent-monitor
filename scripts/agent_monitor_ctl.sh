@@ -23,7 +23,13 @@ load_env() {
 
 is_running() {
   local pid_file="$1"
-  [ -f "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null
+  local pid=""
+  local state=""
+  [ -f "$pid_file" ] || return 1
+  pid="$(cat "$pid_file")"
+  kill -0 "$pid" 2>/dev/null || return 1
+  state="$(ps -p "$pid" -o stat= 2>/dev/null | tr -d ' ')"
+  [ -n "$state" ] && [[ "$state" != Z* ]]
 }
 
 backend_listener_pid() {
@@ -36,6 +42,11 @@ telegram_process_pid() {
 
 start_backend() {
   load_env
+  if ! is_running "$PID_DIR/runner.pid"; then
+    nohup env AGENT_MONITOR_PROCESS_ROLE=runner PYTHONPATH=. "$ROOT/.venv/bin/python" "$ROOT/scripts/runner.py" >> "$LOG_DIR/runner.out.log" 2>> "$LOG_DIR/runner.err.log" &
+    echo $! > "$PID_DIR/runner.pid"
+    echo "runner started pid=$!"
+  fi
   local listener_pid="$(backend_listener_pid)"
   if [ -n "$listener_pid" ]; then
     echo "$listener_pid" > "$PID_DIR/backend.pid"
@@ -115,6 +126,7 @@ case "${1:-status}" in
     ;;
   stop)
     stop_one telegram
+    stop_one runner
     stop_one backend
     ;;
   restart)
@@ -123,6 +135,7 @@ case "${1:-status}" in
     ;;
   status)
     status_one backend
+    status_one runner
     status_one telegram
     ;;
   logs)

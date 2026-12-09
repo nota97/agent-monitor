@@ -139,6 +139,10 @@ class BlockerResponse(BaseModel):
     value: str | None = Field(default=None, max_length=500000)
 
 
+class ToolingResumeRequest(BaseModel):
+    repair_task_id: str | None = Field(default=None, max_length=32)
+
+
 class WorkItemSupplement(BaseModel):
     message: str = Field(min_length=1, max_length=20000)
 

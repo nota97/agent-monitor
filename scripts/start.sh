@@ -29,4 +29,15 @@ if [ -n "$listener_pid" ]; then
   done
 fi
 
+runner_pid_file=".pids/runner.pid"
+runner_started=0
+if [ -f "$runner_pid_file" ] && kill -0 "$(cat "$runner_pid_file")" 2>/dev/null; then
+  echo "runner 已运行 pid=$(cat "$runner_pid_file")"
+else
+  env AGENT_MONITOR_PROCESS_ROLE=runner PYTHONPATH=. .venv/bin/python scripts/runner.py >> logs/runner.out.log 2>> logs/runner.err.log &
+  echo $! > "$runner_pid_file"
+  runner_started=1
+fi
+
+trap 'if [ "$runner_started" = "1" ] && [ -f "$runner_pid_file" ]; then kill "$(cat "$runner_pid_file")" 2>/dev/null || true; rm -f "$runner_pid_file"; fi' EXIT INT TERM
 exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port 18081

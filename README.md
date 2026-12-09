@@ -18,6 +18,7 @@
 - 查看完成摘要、嵌套源码仓库的 Git 基线/Diff、当前工作包的改动文件名和执行记录
 - 在任务记录中维护验收矩阵作为已有结论的索引，不要求六层逐一填写或扩测
 - 知识库不做任务启动前的静态召回。默认由主 Agent 围绕具体对象/行为直接 `knowledge_search` 一次，回读最相关的 1–2 篇实体页；没有具体入口、字段或业务约束增量就停止，转当前代码/配置调查。仅项目名匹配不返回候选，项目名/域名只限定范围。只有直接查询后仍需跨页归纳既有设计时才使用 `knowledge_scout`（独立 pi 进程，仅持 `knowledge_search`/`knowledge_read` 两工具，60 秒预算、最多 4 次搜索、连续 2 次无新页面即硬熔断）；未命中不自动升级探查，超时或失败不重试同一问题。探查证据必须是本人读过的页，负结论须列查证范围；主 Agent 采用前仍须本人 `knowledge_read` 回读，再调用 `knowledge_adopt` 记录具体入口/字段/旧规则及当前核对证据，不能为凑记录采用无关类比。工作台在任务详情展示探查、查询、已读和已采用轨迹。项目目录名与 vault 域名不同名时仍读取知识库 `scripts/domain-overrides.json` 做默认域映射。
+- 知识不是越多越好。只有经过任务验证、能持续改善执行结果的知识，才值得成为系统资产。只有命中页面但没有改变实现、验证路径或排障结果的内容，不记录为采用结论；未验证的现象或假设保留为带边界的 `review` 候选。
 - 知识有效性协议在 vault `_design/knowledge-lifecycle.md`：查询默认排除 retired，review 进入独立 `review_sources`，无元数据保持 legacy；章节回读也返回状态、历史验证日期、适用范围和替代入口。`knowledge_adopt` 拒绝 retired，review 仅允许 `usage=clue`；active/legacy 的实例、版本与环境是否适用仍由当前证据核对。
 - 知识读取返回整页字节的 SHA-256 `read_hash`，并在事件中记录章节和截断情况。`knowledge_adopt` 可传 `section`、`read_hash`；服务端关联本人实际读过的章节/版本，页面变化后要求重读。原 `path + reason` 调用继续可用，自动关联匹配读取记录；无哈希的历史读取需重读，历史事件保持原样。采用理由应说明具体结论、用途和实例边界。任务轨迹展示采用章节，事件保留版本与读取记录 ID。
 - 人工复核后的沉淀要求素材保留结论、适用范围、证据摘录和未验证边界。Agent 输出 `KNOWLEDGE_CAPTURE_RESULT=` 单行 JSON：`written` 附新增 raw 路径，`skipped` 附原因。工作台核对文件存在、属于 raw、新增而非既有素材、带当前任务来源，并记录内容哈希；写入实证完整时允许非零退出，纯文字输出或缺失文件不计成功。事件分为 `knowledge_capture_done` / `knowledge_capture_skipped` / `knowledge_capture_failed`。此校验确认产物身份，不替代事实复核。
@@ -28,6 +29,7 @@
 - 验证与复核分工：主 Agent 加载 `extensions/workbench-verification.md`，独立 Reviewer 与关闭 Reviewer 时的自检共用 `workbench-review-method.md`。Reviewer 启动前，工作台按字段白名单提供原始需求、补充/驳回、行为版本和失败证据；改动摘要与验证记录后置，完整对象、代码片段及长响应改用证据索引，当前结果文件不可读时明确标注历史来源。专项动作在 `workbench-conditional.md`，按任务线索加载；固定规则始终提供实际文件路径和触发条件，供新对象或漏识别时补读。Fuyun 细则引用既有参考文件及门禁，不复制工具协议。业务 pending 仍可交人工复核。
 - 复核通过后可选择提交并推送代码、将 Redmine 工单更新为已解决并登记工时，或仅完成工作台任务
 - 任务完成事件会保存一次结构化闭环快照：`completion_status`、`reviewer`、`business_verification_detail`、`task_result_issues` 和 `soft_warnings`；历史任务没有 Reviewer 结构化事件时显示 `unknown`，不回写 `任务结果.json`
+- Fuyun 工具出现白名单缺失、回读接口缺失或工具契约不匹配时，原任务自动进入工具阻塞，并在 `Fuyun Tooling` 项目创建独立修复任务。修复任务使用普通变更流程和 Reviewer，完成后从原任务详情执行安全恢复，恢复轮只允许 `recover` 或只读回读，禁止重复 `apply`
 
 Git 提交默认关闭；勾选后由原任务 Agent 继续执行提交并推送，结合任务上下文区分既有暂存及未提交文件，只提交本任务改动。工作台核验远端提交成功后才完成任务及所选 Redmine 收尾；失败可重试。工作台不会自动合并或部署代码。
 
@@ -222,22 +224,25 @@ Telegram Bot 是 Workbench 的远程控制面，适合在任务等待复核或�
 ## 架构
 
 ```text
-个人微信
-  ↓
-Wechaty
-  ↓
-Agent Monitor FastAPI
-  ↓
-Mac Mini
-
-Mac Mini
-├── Codex Desktop
-├── Claude Code
-├── Cursor
-├── Chrome
-├── VSCode
-└── Agent Monitor
+浏览器 / Telegram / Wechaty
+            ↓
+       FastAPI API 进程
+            ↓
+       SQLite 事实源
+       ├── WorkItem 状态机
+       ├── ExecutionRun / Review / Blocker
+       ├── TaskEvent 审计事件
+       └── runner_commands 持久化命令队列
+            ↓
+       独立 Runner 进程
+       ├── Pi Runtime
+       ├── Agent 子进程
+       └── 工作包 / evidence / Git / 外部工具
 ```
+
+API 进程负责接口、看板、调度和状态投影。Runner 进程负责 Pi 子进程及其心跳，二者通过 SQLite 命令队列通信。任务状态带版本号和租约，Runner 会持续更新心跳，服务重启时按租约恢复或中断任务。
+
+旧的微信 `claude <内容>` 和 `codex <内容>` 入口保留返回格式，但新提交会先创建 WorkItem，旧 `Task` 记录仅作为兼容投影。
 
 ## 技术栈
 
@@ -499,7 +504,7 @@ mkdir -p database logs screenshots scripts
 ### 3. 启动服务
 
 ```bash
-uvicorn app:app --host 127.0.0.1 --port 18081
+./scripts/start.sh
 ```
 
 ### 4. 验证
@@ -510,14 +515,10 @@ curl http://127.0.0.1:18081/api/status
 
 ## 一键启动
 
-`scripts/start.sh`：
+`scripts/start.sh` 会同时启动 API 和独立 Runner：
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-cd "$(dirname "$0")/.."
-exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port 18081
+./scripts/start.sh
 ```
 
 执行：
@@ -667,7 +668,7 @@ curl -X POST http://127.0.0.1:18081/api/wechat/command \
 
 ## 开机自启动
 
-生成 `scripts/com.agent.monitor.plist`：
+生成 `scripts/com.agent.monitor.plist` 和 `scripts/com.agent.monitor.runner.plist`：
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -699,14 +700,18 @@ curl -X POST http://127.0.0.1:18081/api/wechat/command \
 
 ```bash
 cp scripts/com.agent.monitor.plist ~/Library/LaunchAgents/com.agent.monitor.plist
+cp scripts/com.agent.monitor.runner.plist ~/Library/LaunchAgents/com.agent.monitor.runner.plist
 launchctl load ~/Library/LaunchAgents/com.agent.monitor.plist
+launchctl load ~/Library/LaunchAgents/com.agent.monitor.runner.plist
 ```
 
 卸载：
 
 ```bash
 launchctl unload ~/Library/LaunchAgents/com.agent.monitor.plist
+launchctl unload ~/Library/LaunchAgents/com.agent.monitor.runner.plist
 rm ~/Library/LaunchAgents/com.agent.monitor.plist
+rm ~/Library/LaunchAgents/com.agent.monitor.runner.plist
 ```
 
 ## 测试

@@ -5,6 +5,8 @@ import fcntl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+os.environ.setdefault("AGENT_MONITOR_PROCESS_ROLE", "api")
+
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles

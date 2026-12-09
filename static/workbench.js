@@ -678,6 +678,15 @@ function actionHtml(item) {
     return `<section class="action-panel"><h3>补充任务信息</h3><p>补充内容会发送给当前 Pi 会话，不会重启任务或改变任务状态。</p><textarea id="workItemSupplement" rows="3"></textarea><div class="action-row"><button class="button primary" data-supplement="${item.id}">发送给 Pi</button></div></section>`;
   }
   if (item.status === "blocked" && item.blocker) {
+    if (item.blocker.kind === "tooling_defect") {
+      const repair = item.tooling_repair;
+      const repairStatus = repair?.status || "queued";
+      const canResume = repairStatus === "done";
+      return `<section class="action-panel warning"><h3>${escapeHtml(item.blocker.title)}</h3>
+        <p>${escapeHtml(item.blocker.message || "Fuyun 工具链需要修复。")}</p>
+        <p class="summary-box">修复任务：<button class="runtime-button" data-open-item="${escapeHtml(repair?.id || "")}">${escapeHtml(repair?.id || "未创建")}</button><br>状态：${escapeHtml(statusLabel(repairStatus))}<br>恢复方式：${escapeHtml(item.blocker.resume_strategy || "readback_only")}</p>
+        <div class="action-row">${canResume ? `<button class="button primary" data-tooling-resume="${item.id}" data-repair-task-id="${escapeHtml(repair.id)}">修复完成，安全恢复原任务</button>` : '<span class="action-hint">工具修复任务完成并复核后才能恢复。</span>'}</div></section>`;
+    }
     const needsValue = ["input", "editor", "select"].includes(item.blocker.method);
     return `<section class="action-panel warning"><h3>${escapeHtml(item.blocker.title)}</h3><p>${escapeHtml(item.blocker.message || "Pi 正在等待你的决定。")}</p>
       ${needsValue ? `<textarea id="blockerValue" rows="3" maxlength="500000"></textarea>` : ""}
@@ -899,6 +908,14 @@ async function handleAction(target) {
     const value = $("#blockerValue")?.value || null;
     await request(`/api/workbench/blockers/${target.dataset.id}/respond`, { method: "POST", body: JSON.stringify({ approved: target.dataset.blocker === "approve", value }) });
     showToast("处理结果已发送给 Pi");
+  } else if (target.dataset.toolingResume) {
+    await request(`/api/workbench/items/${target.dataset.toolingResume}/tooling/resume`, {
+      method: "POST", body: JSON.stringify({ repair_task_id: target.dataset.repairTaskId }),
+    });
+    showToast("原任务已重新排队，将先执行安全回读");
+  } else if (target.dataset.openItem) {
+    await openItem(target.dataset.openItem);
+    return;
   } else if (target.dataset.review === "approve") {
     const resolveRedmine = target.dataset.skipRedmine !== "true" && ($("#resolveRedmine")?.checked ?? true);
     const commitAndPush = $("#commitAndPush")?.checked ?? false;
@@ -990,7 +1007,7 @@ document.addEventListener("click", async (event) => {
     renderBoard();
     return;
   }
-  const action = event.target.closest("[data-conversation-complete], [data-module], [data-pi-action], [data-supplement], [data-blocker], [data-review], [data-redmine-retry], [data-retry]");
+  const action = event.target.closest("[data-conversation-complete], [data-module], [data-pi-action], [data-supplement], [data-blocker], [data-tooling-resume], [data-open-item], [data-review], [data-redmine-retry], [data-retry]");
   if (action) {
     if (action.dataset.piAction === "restart" && !window.confirm("将中止当前操作并复用原 session_id 重启 Pi，确认继续？")) return;
     if (action.dataset.piAction === "new-session" && !window.confirm("将结束当前会话并开启新会话，保留工作区、原需求和反馈，自动携带精简改动经验。确认继续？")) return;

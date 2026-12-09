@@ -15,7 +15,10 @@ if database_url.startswith("sqlite:///./"):
     database_url = f"sqlite:///{db_path}"
 
 is_sqlite = database_url.startswith("sqlite")
-engine = create_engine(database_url, connect_args={"check_same_thread": False} if is_sqlite else {})
+engine = create_engine(
+    database_url,
+    connect_args={"check_same_thread": False, "timeout": 30.0} if is_sqlite else {},
+)
 
 
 if is_sqlite:
@@ -23,7 +26,7 @@ if is_sqlite:
     def configure_sqlite(connection, _record) -> None:
         cursor = connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.close()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
@@ -44,7 +47,7 @@ def get_db() -> Generator[Session, None, None]:
 def init_db() -> None:
     from models.audit import Audit  # noqa: F401
     from models.task import Task  # noqa: F401
-    from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, TaskEvent, WorkItem, WorkItemImportReceipt  # noqa: F401
+    from models.workbench import Blocker, ExecutionRun, Project, Review, ReviewImageArtifact, RunnerCommand, TaskEvent, WorkItem, WorkItemImportReceipt  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
     if is_sqlite:

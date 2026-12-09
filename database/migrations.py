@@ -47,6 +47,85 @@ def _review_auto_completed_codex_items(connection: Connection) -> None:
     """)
 
 
+def _add_tooling_blocker_fields(connection: Connection) -> None:
+    if connection.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blockers'").scalar() != 1:
+        return
+    fields = {
+        "kind": "VARCHAR(32) NOT NULL DEFAULT 'user_decision'",
+        "owner": "VARCHAR(32) NOT NULL DEFAULT 'user'",
+        "repair_task_id": "VARCHAR(32)",
+        "source_tool": "VARCHAR(64)",
+        "error_code": "VARCHAR(80)",
+        "resume_strategy": "VARCHAR(32)",
+        "failure_fingerprint": "VARCHAR(64)",
+        "failure_json": "TEXT",
+    }
+    for column, definition in fields.items():
+        if not _has_column(connection, "blockers", column):
+            connection.exec_driver_sql(f"ALTER TABLE blockers ADD COLUMN {column} {definition}")
+
+
+def _add_workbench_leases(connection: Connection) -> None:
+    tables = {row[0] for row in connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "work_items" not in tables:
+        return
+    fields = {
+        "state_version": "INTEGER NOT NULL DEFAULT 0",
+        "lease_owner": "VARCHAR(100)",
+        "lease_expires_at": "DATETIME",
+        "heartbeat_at": "DATETIME",
+    }
+    for column, definition in fields.items():
+        if not _has_column(connection, "work_items", column):
+            connection.exec_driver_sql(f"ALTER TABLE work_items ADD COLUMN {column} {definition}")
+
+    run_fields = {
+        "runner_id": "VARCHAR(100)",
+        "heartbeat_at": "DATETIME",
+        "lease_expires_at": "DATETIME",
+    }
+    if "execution_runs" in tables:
+        for column, definition in run_fields.items():
+            if not _has_column(connection, "execution_runs", column):
+                connection.exec_driver_sql(f"ALTER TABLE execution_runs ADD COLUMN {column} {definition}")
+
+
+def _create_runner_commands(connection: Connection) -> None:
+    tables = {row[0] for row in connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "work_items" not in tables:
+        return
+    connection.exec_driver_sql(
+        """
+        CREATE TABLE IF NOT EXISTS runner_commands (
+            id VARCHAR(32) PRIMARY KEY,
+            work_item_id VARCHAR(32),
+            command VARCHAR(40) NOT NULL,
+            payload TEXT,
+            status VARCHAR(20) NOT NULL DEFAULT 'queued',
+            result TEXT,
+            error TEXT,
+            runner_id VARCHAR(100),
+            created_at DATETIME NOT NULL,
+            started_at DATETIME,
+            ended_at DATETIME,
+            FOREIGN KEY(work_item_id) REFERENCES work_items(id)
+        )
+        """
+    )
+    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_runner_commands_status ON runner_commands(status)")
+    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_runner_commands_work_item_id ON runner_commands(work_item_id)")
+
+
+def _add_legacy_task_work_item(connection: Connection) -> None:
+    tables = {row[0] for row in connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "tasks" not in tables:
+        return
+    if _has_column(connection, "tasks", "work_item_id"):
+        return
+    connection.exec_driver_sql("ALTER TABLE tasks ADD COLUMN work_item_id VARCHAR(32)")
+    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_tasks_work_item_id ON tasks(work_item_id)")
+
+
 MIGRATIONS = [
     (1, _add_work_item_module_key),
     (2, _add_work_item_mode_and_package_path),
@@ -54,6 +133,10 @@ MIGRATIONS = [
     (4, _add_work_item_executor),
     (5, _add_work_item_reviewer_enabled),
     (6, _review_auto_completed_codex_items),
+    (7, _add_tooling_blocker_fields),
+    (8, _add_workbench_leases),
+    (9, _create_runner_commands),
+    (10, _add_legacy_task_work_item),
 ]
 
 
